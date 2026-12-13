@@ -61,7 +61,7 @@ except ImportError:  # 单文件部署（/r/update 只带 relay.py）时的兜�
     branding.PRODUCT_CODEBOSS = "codeboss"
     branding.PRODUCT_AGENTBOSS = "agentboss"
     branding.PRODUCTS = (branding.PRODUCT_CODEBOSS, branding.PRODUCT_AGENTBOSS)
-    branding.PRODUCT_DEFAULT = branding.PRODUCT_CODEBOSS
+    branding.PRODUCT_DEFAULT = branding.PRODUCT_AGENTBOSS
     branding.SERIES = "aiboss"
     branding.PRODUCT_NAMES = {
         branding.PRODUCT_CODEBOSS: {"label": "口袋工头", "app": "CodeBoss"},
@@ -97,6 +97,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zlib
 from aiohttp import web, WSMsgType
 
@@ -231,6 +232,10 @@ METER_EXEMPT_PATHS = ("/api/ext_push", "/api/ext_msg/", "/api/ext_live/", "/api/
                       "/api/ext_term_out/",
                       # 本机偏好（开关/样式）：改配置不算远程使用。
                       "/api/ext_pref",
+                      # IM 聊天置顶（同为本机偏好，桌面 chatLoad 每 10~30 秒打一次）。
+                      "/api/im_pinned",
+                      # IM 主题三档（同为本机偏好，桌面启动回放/切档才打）。
+                      "/api/im_theme",
                       # 标已读（开页/回前台/提醒看完自动发）：属于「看」的一部分。
                       # 以前靠客户端参数 a=0 豁免，2026-11-11 起 a=0 不再算数，必须进表。
                       # 这份表要和 server.py 的 USE_STREAM_PATHS 一字不差（有单测守）。
@@ -599,6 +604,94 @@ def _migrate_users_products(db):
         pass
 
 
+def _ensure_default_team(db, uid):
+    """该账号的默认团队「我的团队」：无则建（建者 role=owner），并把名下设备
+    同步挂进 team_nodes（INSERT OR IGNORE，新登记设备随调随补）。幂等。"""
+    row = db.execute("SELECT id FROM teams WHERE owner_uid=? AND name='我的团队' "
+                     "LIMIT 1", (uid,)).fetchone()
+    if not row:
+        tid = secrets.token_hex(6)
+        db.execute("INSERT INTO teams(id,owner_uid,name,created) VALUES(?,?,?,?)",
+                   (tid, uid, "我的团队", time.time()))
+        db.execute("INSERT INTO team_members(team_id,uid,role) VALUES(?,?,'owner')",
+                   (tid, uid))
+        db.commit()
+    else:
+        tid = row[0]
+    # 已被手动移除（墓碑）的节点不回挂：墓碑对一次性读出，内存过滤
+    excluded = {r[0] for r in db.execute(
+        "SELECT device_id FROM team_node_excluded WHERE team_id=?",
+        (tid,)).fetchall()}
+    for (dev,) in db.execute("SELECT id FROM devices WHERE owner=?",
+                             (uid,)).fetchall():
+        if dev in excluded:
+            continue
+        db.execute("INSERT OR IGNORE INTO team_nodes(team_id,device_id) VALUES(?,?)",
+                   (tid, dev))
+    db.commit()
+    return tid
+
+
+def _auto_enroll_node(db, dev):
+    # 登录即接入：有主、非匿名、非冻结的设备连上 /link 即挂入账号的全部团队（幂等）
+    row = db.execute("SELECT owner,anon,frozen FROM devices WHERE id=?", (dev,)).fetchone()
+    if not row or not row[0] or row[1] or row[2]:
+        return
+    owner = row[0]
+    _ensure_default_team(db, owner)
+    # 手动移除过的团队（墓碑）不再自动挂回：该设备的墓碑团队一次性读出
+    excluded = {r[0] for r in db.execute(
+        "SELECT team_id FROM team_node_excluded WHERE device_id=?",
+        (dev,)).fetchall()}
+    for (tid,) in db.execute("SELECT team_id FROM team_members WHERE uid=?",
+                             (owner,)).fetchall():
+        if tid in excluded:
+            continue
+        db.execute("INSERT OR IGNORE INTO team_nodes(team_id,device_id) VALUES(?,?)",
+                   (tid, dev))
+    db.commit()
+
+
+def _my_role(db, team_id, uid):
+    """uid 在团队里的角色（owner/admin/member），非成员 None。"""
+    r = db.execute("SELECT role FROM team_members WHERE team_id=? AND uid=?",
+                   (team_id, uid)).fetchone()
+    return r[0] if r else None
+
+
+_ROLE_RANK = {"member": 1, "admin": 2, "owner": 3}
+
+# 聊天滚动窗口：每个会话对外只保留最近 N 条、最近 D 天（后续分页/清理同口径）。
+CHAT_WIN_N = 200
+CHAT_WIN_DAYS = 7
+
+
+def _need_role(db, team_id, uid, min_role):
+    """写操作权限收口：角色 >= min_role 才放行，返回实际角色；否则 None（403）。"""
+    r = _my_role(db, team_id, uid)
+    return r if r and _ROLE_RANK.get(r, 0) >= _ROLE_RANK[min_role] else None
+
+
+def _uid_by_phone(db, phone):
+    """手机号=账号：找到 uid，查无此人 None。"""
+    row = db.execute("SELECT id FROM users WHERE phone=?", (phone,)).fetchone()
+    return row[0] if row else None
+
+
+def _my_silicon_role(db, team_id, device_id, agent_id):
+    """硅基成员在团队里的角色（人类授的），不存在 None。"""
+    r = db.execute("SELECT role FROM team_silicon WHERE team_id=? AND device_id=? "
+                   "AND agent_id=?", (team_id, device_id, agent_id)).fetchone()
+    return r[0] if r else None
+
+
+def _migrate_teams(db):
+    """存量设备 owner 全部收进默认团队（幂等）：历史数据全部迁移到默认团队下。"""
+    for (uid,) in db.execute(
+            "SELECT DISTINCT owner FROM devices WHERE owner IS NOT NULL").fetchall():
+        _ensure_default_team(db, uid)
+
+
 def _parse_products(raw):
     """后台填的端权限 → CSV 或 None（None = 按套餐）。
     列表/CSV 都收；全脏值当「一个端都不给」（空串），别静默变成 null。"""
@@ -614,7 +707,7 @@ def _allowed_products(db, uid):
 
     - users.products 有值（含空串）→ 逐账号覆盖
     - pro / max 且未过期 → 双端
-    - 其它 → 只给 users.product 那条线，缺省 codeboss
+    - 其它 → 只给 users.product 那条线，缺省线（2026-12-09 起 agentboss）
     绝不收回正在用的端：free 账号 product=agentboss 仍拿 agentboss。
     脏值（不是空串、但一个合法端都没有）按套餐走，别把人锁死。"""
     row = db.execute("SELECT product, products FROM users WHERE id=?",
@@ -802,9 +895,9 @@ def _plan_override_save(db, uid, lim):
 
 
 def _plans_for(product):
-    """产品线可见的档位表：档位 dict 里 "product" 键标记归属（缺省 codeboss），
+    """产品线可见的档位表：档位 dict 里 "product" 键标记归属（无键档随缺省线走），
     skus/packs 是夹带的价目表不算档位。product 值经 valid_product 清洗，
-    脏值自然回落 codeboss，不用单独校验。"""
+    脏值自然回落缺省线（2026-12-09 起 agentboss），不用单独校验。"""
     product = branding.valid_product(product)
     return {k: v for k, v in (plans() or {}).items()
             if isinstance(v, dict) and k not in ("skus", "packs")
@@ -812,7 +905,7 @@ def _plans_for(product):
 
 
 def _user_product(db, uid):
-    """用户的产品线（users.product，缺省 codeboss）。"""
+    """用户的产品线（users.product，缺省=PRODUCT_DEFAULT）。"""
     uid = _acct_uid(uid)
     if not uid:
         return branding.PRODUCT_DEFAULT
@@ -2059,6 +2152,110 @@ def db_init(path):
       owner_uid INTEGER NOT NULL, to_uid INTEGER NOT NULL,
       code TEXT NOT NULL, created REAL, expires REAL,
       status TEXT DEFAULT 'pending');   -- pending / approved / denied / expired
+    /* 团队（钉钉式组织，spec 2026-12-09）：账号↔团队多对多；人类成员挂角色
+       owner/admin/member；硅基成员无手机号、人类统一管理、可持角色。 */
+    CREATE TABLE IF NOT EXISTS teams(
+      id TEXT PRIMARY KEY, owner_uid INTEGER, name TEXT, created REAL);
+    CREATE TABLE IF NOT EXISTS team_members(
+      team_id TEXT NOT NULL, uid INTEGER NOT NULL, role TEXT NOT NULL,
+      PRIMARY KEY(team_id, uid));
+    CREATE TABLE IF NOT EXISTS team_nodes(
+      team_id TEXT NOT NULL, device_id TEXT NOT NULL,
+      PRIMARY KEY(team_id, device_id));
+    /* 硅基成员可持角色（人类授权限，本期落数据、权限面后续展开）。 */
+    CREATE TABLE IF NOT EXISTS team_silicon(
+      team_id TEXT NOT NULL, device_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+      name TEXT, kind TEXT, role TEXT DEFAULT 'member',
+      added_by INTEGER, updated_at REAL,
+      PRIMARY KEY(team_id, device_id, agent_id));
+    /* 节点 agent 库存：host 连接时全量上报（挂硅基成员的来源）。 */
+    CREATE TABLE IF NOT EXISTS node_agents(
+      device_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+      name TEXT, kind TEXT, updated_at REAL,
+      PRIMARY KEY(device_id, agent_id));
+    /* contacts=好友关系边（friend_req/ok/friends，见聊天区 handler）；
+       agent_owner=硅基人个人归属（预留：本期零写入零 API）。
+       不变式：硅基人现必属人类或团队、无独立态；身份(node_agents)与归属
+       (边表)分离——未来独立=加 agent_registry 重指边表，这几张表零迁移。 */
+    CREATE TABLE IF NOT EXISTS contacts(
+      owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL,
+      target_kind TEXT NOT NULL, target_id TEXT NOT NULL,
+      status TEXT, created REAL,
+      PRIMARY KEY(owner_kind, owner_id, target_kind, target_id));
+    CREATE TABLE IF NOT EXISTS agent_owner(
+      device_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+      owner_uid INTEGER, created REAL,
+      PRIMARY KEY(device_id, agent_id));
+    CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, team_id TEXT NOT NULL,
+      type TEXT NOT NULL, title TEXT, home_device TEXT, created_by INTEGER,
+      created REAL, last_ts REAL DEFAULT 0, last_text TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS chat_members(chat_id TEXT NOT NULL, mem_id TEXT NOT NULL,
+      role TEXT DEFAULT 'member', joined REAL, PRIMARY KEY(chat_id, mem_id));
+    CREATE TABLE IF NOT EXISTS chat_msgs(chat_id TEXT NOT NULL, seq INTEGER NOT NULL,
+      sender TEXT NOT NULL, t TEXT NOT NULL, body TEXT NOT NULL, ts REAL NOT NULL,
+      PRIMARY KEY(chat_id, seq));
+    CREATE TABLE IF NOT EXISTS chat_reads(chat_id TEXT NOT NULL, mem_id TEXT NOT NULL,
+      seq INTEGER DEFAULT 0, PRIMARY KEY(chat_id, mem_id));
+    /* B2 递交回执（2026-12-13 ACK 拍板）：si/ext 成员「这轮消息已送达（注入成功）」
+       指针——形状与 chat_reads 同构、只前进不回退；每成员一行，不违「不新建大表」。 */
+    CREATE TABLE IF NOT EXISTS chat_acks(chat_id TEXT NOT NULL, mem_id TEXT NOT NULL,
+      seq INTEGER DEFAULT 0, PRIMARY KEY(chat_id, mem_id));
+    /* 召唤挂起（计划 D）：离线开发机的 chat_summon 帧原样存这里，/link 上线
+       逐帧补投后删行（幂等=行删即终点）。frame 是完整投递帧的 JSON 串。 */
+    CREATE TABLE IF NOT EXISTS chat_pending(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT, seq INTEGER, dev TEXT,
+      frame TEXT, created REAL, claim TEXT DEFAULT '');
+    /* P1.5 外部 si 收件箱（Lane A Task 5）：领取账本——挂起时记下 pid→dev 归属，
+       补投删行后仍能判行属（别的 dev 领 → 403）并让「已领取」在送达后仍可见
+       （送达≠领取）。回放只删 chat_pending，本表不删（db_init 按 30 天清理）。 */
+    CREATE TABLE IF NOT EXISTS chat_pending_claims(
+      pid INTEGER PRIMARY KEY, chat_id TEXT, seq INTEGER, dev TEXT,
+      claim TEXT DEFAULT '', created REAL);
+    /* P1.5 采集（Lane A Task 1）：来源注册表——新增来源=加一行配置不改代码；
+       来源自己的 secret 服务端签发只落库（外部来源凭据的壳），响应/日志永不
+       回显；外部来源默认只投不读（perms='push-only'）。 */
+    CREATE TABLE IF NOT EXISTS record_sources(
+      source_id TEXT PRIMARY KEY, name TEXT, kind TEXT, owner_uid INTEGER,
+      dev TEXT, secret TEXT, delivery TEXT, perms TEXT DEFAULT 'push-only',
+      enabled INTEGER DEFAULT 1, created REAL);
+    /* 统一记录信封：不管什么来源，进来都归一成同一结构（谁/何时/类型/原文/
+       附件引用/来源内唯一 ID）；UNIQUE(source_id,source_msg_id)=重复投递幂等。 */
+    CREATE TABLE IF NOT EXISTS record_envelopes(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, source_id TEXT, member TEXT,
+      recorded_at REAL, type TEXT, body TEXT, attach_refs TEXT DEFAULT '',
+      source_msg_id TEXT, created REAL, UNIQUE(source_id, source_msg_id));
+    /* P1.5-L0 时间线补列（老库走下面 ALTER，零迁移）：end_at=时间段终点
+       （0=时间点）；precision=时间精度如实保留（''/s/min/day，不伪造时刻）；
+       rel_group=同一事件多视角关联组 id（本件只存，不自动建议）；
+       visibility=视图层隐私（'team'/'private'，private=家人等仅主人内容，
+       读口硬过滤，team 角色永远拿不到）。 */
+    CREATE INDEX IF NOT EXISTS idx_record_env_src ON record_envelopes(source_id, id);
+    /* P1.5 任务卡台账（Lane A Task 4）：卡=八态状态机真相（派/领/复述确认/进行中/
+       完/打回/验收通过/验收打回）；事件=每次流转 append 一行（时间线只增不改，
+       书记去重/早报/Muse oversight 读它）。卡与事件同事务落库。 */
+    CREATE TABLE IF NOT EXISTS task_cards(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, team_id TEXT, title TEXT,
+      status TEXT DEFAULT 'assigned', assignee TEXT, acceptor TEXT DEFAULT '',
+      created_by TEXT, created REAL, updated REAL);
+    CREATE INDEX IF NOT EXISTS idx_task_cards_team ON task_cards(team_id, id);
+    CREATE TABLE IF NOT EXISTS task_card_events(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER, actor TEXT,
+      action TEXT, detail TEXT DEFAULT '', ts REAL);
+    CREATE INDEX IF NOT EXISTS idx_task_card_ev ON task_card_events(card_id, id);
+    /* P2 同步引擎车道一（2026-12-12）：host 间副本通道——中继只存结构化记录和
+       水位元数据（本车道明文，加密/vault 迁移是后续车道，这里零加密逻辑）。
+       seq 全局自增，账号+kind 靠 WHERE 过滤；判重在 host 账本层做，通道层不判重
+       （同一条内容重复 put=新 seq，不炸不拦）。 */
+    CREATE TABLE IF NOT EXISTS sync_records(
+      account_uid TEXT NOT NULL, kind TEXT NOT NULL,
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, rec TEXT NOT NULL,
+      from_dev TEXT, created REAL);
+    CREATE INDEX IF NOT EXISTS idx_sync_rec ON sync_records(account_uid, kind, seq);
+    /* 各设备各 (account,kind) 消费到的水位（拉取游标）：ack 越过该账号该类
+       当前最大 seq 拒绝（游标不许跳过没拉过的记录）。只是元数据，不动记录。 */
+    CREATE TABLE IF NOT EXISTS sync_watermark(
+      account_uid TEXT NOT NULL, kind TEXT NOT NULL, dev TEXT NOT NULL,
+      seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_uid, kind, dev));
     CREATE TABLE IF NOT EXISTS email_codes(
       id INTEGER PRIMARY KEY, email TEXT NOT NULL, code TEXT NOT NULL,
       purpose TEXT NOT NULL, created REAL, expires REAL, used INTEGER DEFAULT 0);
@@ -2277,12 +2474,27 @@ def db_init(path):
                  "WHERE fp<>''",
                  # 客户端名额按设备指纹去重（2026-11-21）：壳丢 cookie/后台通道
                  # 各占一个名额，一台手机能吃掉好几个。老行启动时按 UA 回填。
-                 "ALTER TABLE clients ADD COLUMN dev TEXT DEFAULT ''"):
+                 "ALTER TABLE clients ADD COLUMN dev TEXT DEFAULT ''",
+                 # 好友申请的验证消息（跨团队加好友时对方能看到；老库补列）
+                 "ALTER TABLE contacts ADD COLUMN msg TEXT",
+                 # P1.5 收件箱：挂起行补领取列（老库补列，存量行 claim=''）
+                 "ALTER TABLE chat_pending ADD COLUMN claim TEXT DEFAULT ''",
+                 # P1.5-L0 时间线：信封补时间段终点/精度/关联组/可见度（老库补列，
+                 # 存量行落默认：0=时间点、''=精度未标、''=无关联组、'team'=团队可见）
+                 "ALTER TABLE record_envelopes ADD COLUMN end_at REAL DEFAULT 0",
+                 "ALTER TABLE record_envelopes ADD COLUMN precision TEXT DEFAULT ''",
+                 "ALTER TABLE record_envelopes ADD COLUMN rel_group TEXT DEFAULT ''",
+                 "ALTER TABLE record_envelopes ADD COLUMN visibility TEXT DEFAULT 'team'",
+                 # 团队节点移除墓碑：手动移除后，重连/自动接入不得把节点再挂回去
+                 "CREATE TABLE IF NOT EXISTS team_node_excluded("
+                 "team_id TEXT NOT NULL, device_id TEXT NOT NULL, created REAL, "
+                 "PRIMARY KEY(team_id, device_id))"):
         try:  # 旧库迁移：补列（已存在则忽略）
             db.execute(stmt)
         except sqlite3.OperationalError:
             pass
     _migrate_users_products(db)   # 端权限列（同样幂等）
+    _migrate_teams(db)            # 存量设备 owner 收进默认团队（幂等）
     # 时长包余额一次性从「分钟」换算成「秒」：老库里 min 有值的行换算后清 0，
     # 所以只会跑一次。这是用户已经买到的余额，不能当成历史丢掉。
     try:
@@ -2307,6 +2519,11 @@ def db_init(path):
     except sqlite3.OperationalError:
         pass
     _clients_dev_backfill(db)   # 老客户端行补设备指纹（幂等、几毫秒）
+    try:   # 领取账本只留 30 天：挂起行早被补投删净，账本只为「送达后仍可认领」
+        db.execute("DELETE FROM chat_pending_claims WHERE created < ?",
+                   (time.time() - 30 * 86400,))
+    except sqlite3.OperationalError:
+        pass
     db.commit()
     return db
 
@@ -2385,8 +2602,38 @@ def check_acct_tok(app, db, tok):
     return uid
 
 
+# 设备凭证可代表账号主人的聊天面白名单（2026-12-10 热修）：桌面 App 与局域网
+# 直连的页面 origin 是 host，浏览器里没有中继用户会话（r_sess），而聊天注册表
+# 在中继——host 的 h_r_proxy 用本机设备凭证头转调这组路径，owner 由设备凭证
+# 隐含（同 _relay_dev_call「账号/设备归中继」的架构口径）。白名单只圈聊天面：
+# 账号/计费/设备管理面绝不认设备头，只有 cookie 能到。
+_DEV_UID_PATHS = ("/r/chats", "/r/chat_", "/r/teams", "/r/team_",
+                  "/r/friends", "/r/friend_", "/r/timeline", "/r/briefing")
+
+
+def _uid_from_dev(request):
+    """X-CB-Dev/X-CB-Sec 头 → 设备主人 uid。坏密/匿名机（无主）/缺头一律 None；
+    冻结机只读（写面按未登录拒，同 h_chat_send_dev 的只读纪律）。"""
+    dev = (request.headers.get("X-CB-Dev") or "").strip()
+    sec = (request.headers.get("X-CB-Sec") or "").strip()
+    if not dev or not sec:
+        return None
+    path = getattr(request, "path", "") or ""
+    if not path.startswith(_DEV_UID_PATHS):
+        return None
+    drow = _db(request.app).execute(
+        "SELECT secret,owner,frozen FROM devices WHERE id=?", (dev,)).fetchone()
+    if not drow or not hmac.compare_digest(drow[0], sec) or not drow[1]:
+        return None
+    if drow[2] and (getattr(request, "method", "GET") != "GET"):
+        return None
+    return int(drow[1])
+
+
 def uid_of(request):
     tok = request.cookies.get("r_sess") or ""
+    if not tok:
+        return _uid_from_dev(request)   # 无 cookie 才认设备凭证头（页面代理专用）
     parts = tok.split(".")
     if len(parts) != 3:
         return None
@@ -14047,6 +14294,2208 @@ async def r_devices(request):
     return web.json_response(_devices_payload(request.app, db, uid))
 
 
+def _team_nodes_payload(app, db, team_id):
+    """团队的节点列表（形状同 _devices_payload 的行，配额无关）。"""
+    rows = db.execute(
+        "SELECT d.id,d.name,d.last_seen,d.frozen,d.product FROM team_nodes tn "
+        "JOIN devices d ON d.id=tn.device_id WHERE tn.team_id=? "
+        "ORDER BY d.last_seen DESC", (team_id,)).fetchall()
+    out = []
+    for did, name, seen, fz, product in rows:
+        ws = app["links"].get(did) if "links" in app else None
+        out.append({"id": did, "name": name, "online": bool(ws and not ws.closed),
+                    "frozen": bool(fz),
+                    "product": product or branding.PRODUCT_DEFAULT})
+    return out
+
+
+async def r_teams(request):
+    """我所在的团队（按 team_members 成员关系，含角色）+ 每队节点。
+    首调懒建默认团队：账号还没团队时给「我的团队」（历史数据都在这）。
+    T5b（xu 2026-12-12 拍板「团队是硅基人+人构成的」）：每队带 silicon/human
+    两个整数字段=成员按实体计数（人=team_members、硅基人=team_silicon）——
+    顶栏头像浮层副标题「N 硅基人 · M 人」吃它；只读计数，不动任何写路径。"""
+    uid = uid_of(request)
+    if uid is None:
+        return web.json_response({"ok": False, "error": "未登录"}, status=401)
+    db = _db(request.app)
+    _ensure_default_team(db, uid)
+    out = []
+    for tid, name, role in db.execute(
+            "SELECT t.id,t.name,m.role FROM team_members m JOIN teams t "
+            "ON t.id=m.team_id WHERE m.uid=? ORDER BY t.created", (uid,)).fetchall():
+        sil = db.execute("SELECT COUNT(*) FROM team_silicon WHERE team_id=?",
+                         (tid,)).fetchone()[0]
+        hum = db.execute("SELECT COUNT(*) FROM team_members WHERE team_id=?",
+                         (tid,)).fetchone()[0]
+        out.append({"id": tid, "name": name, "my_role": role,
+                    "silicon": int(sil), "human": int(hum),
+                    "nodes": _team_nodes_payload(request.app, db, tid)})
+    return web.json_response({"ok": True, "teams": out})
+
+
+async def r_team_roster(request):
+    """团队名册：人类成员（uid+角色）+ 硅基成员（可持角色）+ 节点。非成员 403。
+    墓碑追加（P1.5-L7 ⑧）：被移除节点（team_node_excluded）以 excluded:1 追加在
+    nodes 尾段，**只对 owner/admin**——member 视角不出现（谁被移出的账不给普通
+    成员看）。只读拼装：不改既有节点行语义，undo 仍走 /r/team_node_del。"""
+    uid = uid_of(request)
+    if uid is None:
+        return web.json_response({"ok": False, "error": "未登录"}, status=401)
+    db = _db(request.app)
+    tid = (request.query.get("team") or request.rel_url.query.get("team") or "").strip()
+    row = db.execute("SELECT name FROM teams WHERE id=?", (tid,)).fetchone()
+    if not row:
+        return web.json_response({"ok": False, "error": "团队不存在"})
+    role = _my_role(db, tid, uid)
+    if role is None:
+        return web.json_response({"ok": False, "error": "无权访问"}, status=403)
+    humans = [{"uid": u, "role": rr} for u, rr in db.execute(
+        "SELECT uid,role FROM team_members WHERE team_id=? ORDER BY "
+        "CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END",
+        (tid,)).fetchall()]
+    silicon = [{"device_id": dv, "agent_id": ag, "name": n, "kind": k, "role": sr}
+               for dv, ag, n, k, sr in db.execute(
+        "SELECT device_id,agent_id,name,kind,role FROM team_silicon "
+        "WHERE team_id=? ORDER BY updated_at", (tid,)).fetchall()]
+    nodes = _team_nodes_payload(request.app, db, tid)
+    if role in ("owner", "admin"):
+        for did, name in db.execute(
+                "SELECT x.device_id,d.name FROM team_node_excluded x "
+                "JOIN devices d ON d.id=x.device_id WHERE x.team_id=? "
+                "ORDER BY x.created", (tid,)).fetchall():
+            nodes.append({"id": did, "name": name, "online": False,
+                          "frozen": False, "excluded": 1})
+    return web.json_response({"ok": True, "team": {"id": tid, "name": row[0]},
+                              "humans": humans, "silicon": silicon,
+                              "nodes": nodes})
+
+
+def _json_err(msg, status=400):
+    return web.json_response({"ok": False, "error": msg}, status=status)
+
+
+async def _team_write(request, min_role):
+    """管理 API 共用头：登录 + 取 body + 权限。返回 (uid, db, data, actor_role) 或 Response。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    data = await request.json()
+    actor = _need_role(db, data.get("team"), uid, min_role)
+    if not actor:
+        return _json_err("无权操作", 403)
+    return uid, db, data, actor
+
+
+def _node_agents_store(db, dev, agents):
+    """host 连接时全量上报 agent 库存：同设备整体替换（旧条目不残留）。"""
+    db.execute("DELETE FROM node_agents WHERE device_id=?", (dev,))
+    for a in agents or []:
+        aid = str(a.get("id") or "").strip()
+        if not aid:
+            continue
+        db.execute("INSERT OR REPLACE INTO node_agents(device_id,agent_id,name,kind,"
+                   "updated_at) VALUES(?,?,?,?,?)",
+                   (dev, aid, str(a.get("name") or "")[:80],
+                    str(a.get("kind") or a.get("id") or "")[:40], time.time()))
+    db.commit()
+
+
+async def h_node_agents(request):
+    """POST /api/node_agents —— 开发机凭证（X-CB-Dev/X-CB-Sec）全量上报本机
+    agent 库存（团队挂硅基成员的来源；团队硅基成员的归属在 team_silicon，
+    库存只回答「这台机上有什么」）。"""
+    dev = (request.headers.get("X-CB-Dev") or "").strip()
+    sec = (request.headers.get("X-CB-Sec") or "").strip()
+    if not dev:
+        return _json_err("未登录或设备未选", 401)
+    row = _db(request.app).execute("SELECT secret FROM devices WHERE id=?", (dev,)).fetchone()
+    if not row or not hmac.compare_digest(row[0], sec):
+        return _json_err("未登录或设备未选", 401)
+    try:
+        d = await request.json()
+    except Exception:
+        return _json_err("格式不对")
+    if not isinstance(d, dict) or not isinstance(d.get("agents"), list):
+        return _json_err("格式不对")
+    agents = d["agents"][:200]
+    _node_agents_store(_db(request.app), dev, agents)
+    return web.json_response({"ok": True, "n": len(agents)})
+
+
+async def r_team_new(request):
+    """建团：任何登录账号可建（账号权利，与既有团队角色无关），建者 owner。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    data = await request.json()
+    name = (data.get("name") or "").strip()[:40]
+    if not name:
+        return _json_err("团队名不能为空")
+    db = _db(request.app)
+    tid = secrets.token_hex(6)
+    db.execute("INSERT INTO teams(id,owner_uid,name,created) VALUES(?,?,?,?)",
+               (tid, uid, name, time.time()))
+    db.execute("INSERT INTO team_members(team_id,uid,role) VALUES(?,?,'owner')", (tid, uid))
+    db.commit()
+    return web.json_response({"ok": True, "team": {"id": tid, "name": name}})
+
+
+async def r_team_member_add(request):
+    """邀人类成员（手机号=账号）。owner 可授 admin/member；admin 只能拉 member。"""
+    got = await _team_write(request, "admin")
+    if isinstance(got, web.Response):
+        return got
+    uid, db, data, actor = got
+    phone = (data.get("phone") or "").strip()
+    role = data.get("role") or "member"
+    if role not in ("member", "admin"):
+        return _json_err("角色只能是 admin/member")
+    if role == "admin" and actor != "owner":
+        return _json_err("只有主管理员能授管理员", 403)
+    target = _uid_by_phone(db, phone)
+    if target is None:
+        return _json_err("账号不存在")
+    if _my_role(db, data["team"], target) == "owner":
+        return _json_err("不能动主管理员", 403)
+    db.execute("INSERT INTO team_members(team_id,uid,role) VALUES(?,?,?) "
+               "ON CONFLICT(team_id,uid) DO UPDATE SET role=excluded.role",
+               (data["team"], target, role))
+    db.commit()
+    return web.json_response({"ok": True})
+
+
+async def r_team_member_role(request):
+    """改人类成员角色：仅 owner；owner 本身不可降。"""
+    got = await _team_write(request, "owner")
+    if isinstance(got, web.Response):
+        return got
+    uid, db, data, actor = got
+    role = data.get("role")
+    if role not in ("member", "admin"):
+        return _json_err("角色只能是 admin/member")
+    target = int(data.get("uid") or 0)
+    if _my_role(db, data["team"], target) == "owner":
+        return _json_err("不能动主管理员", 403)
+    db.execute("UPDATE team_members SET role=? WHERE team_id=? AND uid=?",
+               (role, data["team"], target))
+    db.commit()
+    return web.json_response({"ok": True})
+
+
+async def r_team_member_del(request):
+    """移除人类成员：owner 可移 admin/member；admin 只能移 member；owner 不可被移。"""
+    got = await _team_write(request, "admin")
+    if isinstance(got, web.Response):
+        return got
+    uid, db, data, actor = got
+    target = int(data.get("uid") or 0)
+    trole = _my_role(db, data["team"], target)
+    if trole == "owner":
+        return _json_err("不能移主管理员", 403)
+    if trole == "admin" and actor != "owner":
+        return _json_err("只有主管理员能移管理员", 403)
+    db.execute("DELETE FROM team_members WHERE team_id=? AND uid=?", (data["team"], target))
+    db.commit()
+    return web.json_response({"ok": True})
+
+
+async def r_team_silicon_add(request):
+    """挂硅基成员：从团队节点的 agent 库存选（不在库存/节点不在团队 → 403）。"""
+    got = await _team_write(request, "admin")
+    if isinstance(got, web.Response):
+        return got
+    uid, db, data, actor = got
+    team, dev, agent = data.get("team"), data.get("device") or "", data.get("agent") or ""
+    if not db.execute("SELECT 1 FROM team_nodes WHERE team_id=? AND device_id=?",
+                      (team, dev)).fetchone():
+        return _json_err("节点不在这个团队", 403)
+    inv = db.execute("SELECT name,kind FROM node_agents WHERE device_id=? AND agent_id=?",
+                     (dev, agent)).fetchone()
+    if not inv:
+        return _json_err("agent 不在该节点库存", 403)
+    db.execute("INSERT INTO team_silicon(team_id,device_id,agent_id,name,kind,role,"
+               "added_by,updated_at) VALUES(?,?,?,?,?,'member',?,?)",
+               (team, dev, agent, inv[0], inv[1], uid, time.time()))
+    db.commit()
+    return web.json_response({"ok": True})
+
+
+async def r_team_silicon_role(request):
+    """人类给硅基成员授角色（owner/admin 档；owner 角色只属人类）。
+    角色绑定的实际权限执行后续阶段实现，本期只落数据。"""
+    got = await _team_write(request, "admin")
+    if isinstance(got, web.Response):
+        return got
+    uid, db, data, actor = got
+    role = data.get("role")
+    if role == "owner":
+        return _json_err("owner 角色只属人类", 403)
+    if role not in ("member", "admin"):
+        return _json_err("硅基成员角色只能是 admin/member")
+    db.execute("UPDATE team_silicon SET role=?, updated_at=? WHERE team_id=? "
+               "AND device_id=? AND agent_id=?",
+               (role, time.time(), data["team"], data.get("device") or "",
+                data.get("agent") or ""))
+    db.commit()
+    return web.json_response({"ok": True})
+
+
+async def r_team_silicon_del(request):
+    """移出硅基成员。"""
+    got = await _team_write(request, "admin")
+    if isinstance(got, web.Response):
+        return got
+    uid, db, data, actor = got
+    db.execute("DELETE FROM team_silicon WHERE team_id=? AND device_id=? AND agent_id=?",
+               (data["team"], data.get("device") or "", data.get("agent") or ""))
+    db.commit()
+    return web.json_response({"ok": True})
+
+
+async def r_team_node_del(request):
+    """移除团队节点：team owner/admin 可移除并落墓碑（重连/自动接入不挂回）；
+    body 带 undo=true 则删墓碑并即时补回节点行（设备仍满足自动接入条件时）。
+    均幂等。"""
+    got = await _team_write(request, "admin")
+    if isinstance(got, web.Response):
+        return got
+    uid, db, data, actor = got
+    team = data["team"]
+    dev = str(data.get("device") or "").strip()
+    if not dev:
+        return _json_err("缺少设备")
+    if data.get("undo"):
+        db.execute("DELETE FROM team_node_excluded WHERE team_id=? AND device_id=?",
+                   (team, dev))
+        # 与 _auto_enroll_node 同语义：设备存在、有主、非匿名、非冻结，
+        # 且 owner 仍是该团队成员，才即时补回；否则下次连接自然回来。
+        row = db.execute("SELECT owner,anon,frozen FROM devices WHERE id=?",
+                         (dev,)).fetchone()
+        if (row and row[0] and not row[1] and not row[2]
+                and db.execute("SELECT 1 FROM team_members WHERE team_id=? AND uid=?",
+                               (team, row[0])).fetchone()):
+            db.execute("INSERT OR IGNORE INTO team_nodes(team_id,device_id) VALUES(?,?)",
+                       (team, dev))
+    else:
+        db.execute("DELETE FROM team_nodes WHERE team_id=? AND device_id=?",
+                   (team, dev))
+        db.execute("INSERT OR IGNORE INTO team_node_excluded(team_id,device_id,created) "
+                   "VALUES(?,?,?)", (team, dev, time.time()))
+    db.commit()
+    return web.json_response({"ok": True})
+
+
+# ---------- 聊天（IM）----------
+# 成员键：u:<uid> 人类账号；si:<device>:<agent> 团队硅基成员；ext:<id> 外部成员
+# （免团队硅基登记闸）。聊天只存成员键，人类/硅基的身份解析留给后续任务。
+
+def _mem_human_uid(mem_id):
+    """'u:42' -> 42；si:/ext: 等非人类成员键 -> None。"""
+    s = str(mem_id or "")
+    if not s.startswith("u:"):
+        return None
+    try:
+        return int(s[2:])
+    except ValueError:
+        return None
+
+
+def _chat_members(db, chat_id):
+    """会话成员键列表（按入会顺序）。"""
+    return [r[0] for r in db.execute(
+        "SELECT mem_id FROM chat_members WHERE chat_id=? ORDER BY joined, rowid",
+        (chat_id,)).fetchall()]
+
+
+def _chat_is_member(db, chat_id, mem_id):
+    return db.execute("SELECT 1 FROM chat_members WHERE chat_id=? AND mem_id=?",
+                      (chat_id, mem_id)).fetchone() is not None
+
+
+def _chat_next_seq(db, chat_id):
+    """下一条消息的 seq：MAX(seq)+1，空会话从 1 起。"""
+    return db.execute("SELECT COALESCE(MAX(seq),0)+1 FROM chat_msgs WHERE chat_id=?",
+                      (chat_id,)).fetchone()[0]
+
+
+def _chat_unread(db, chat_id, mem_id):
+    """未读数：seq 大于已读指针、且不是自己发的消息条数（无指针按 0 起算）。"""
+    return db.execute(
+        "SELECT COUNT(*) FROM chat_msgs WHERE chat_id=? AND seq>("
+        "COALESCE((SELECT seq FROM chat_reads WHERE chat_id=? AND mem_id=?),0)) "
+        "AND sender<>?",
+        (chat_id, chat_id, mem_id, mem_id)).fetchone()[0]
+
+
+async def _chat_body(request):
+    """取请求体：真 aiohttp 的 request.json() 是协程，测试里的桩是同步 lambda。
+    坏 JSON/空体一律返回 None——调用方按「非 dict → 400」处理，别让
+    JSONDecodeError 直穿成 500（r_chat_send / h_chat_send_dev 共用此口径）。"""
+    try:
+        data = request.json()
+        if asyncio.iscoroutine(data):
+            data = await data
+        return data
+    except Exception:
+        return None
+
+
+def _chat_dict(db, cid):
+    r = db.execute("SELECT id,team_id,type,title,home_device,created_by,created,"
+                   "last_ts,last_text FROM chats WHERE id=?", (cid,)).fetchone()
+    if not r:
+        return None
+    return {"id": r[0], "team": r[1], "type": r[2], "title": r[3],
+            "home_device": r[4], "created_by": r[5], "created": r[6],
+            "last_ts": r[7], "last_text": r[8],
+            "members": _chat_members(db, cid)}
+
+
+# 好友边表复用预留的 contacts：四元组列全是 TEXT，人类好友固定
+# owner_kind=target_kind='u'，owner_id/target_id 存 uid 的字符串。
+def _contact_status(db, owner, target):
+    r = db.execute("SELECT status FROM contacts WHERE owner_kind='u' AND owner_id=? "
+                   "AND target_kind='u' AND target_id=?",
+                   (str(owner), str(target))).fetchone()
+    return r[0] if r else None
+
+
+def _is_friend(db, a, b):
+    """双向任一 accepted 即好友（accept 写双向行，单查一行也够；双向查询留容错）。"""
+    if a == b:
+        return False
+    return (_contact_status(db, a, b) == "accepted"
+            or _contact_status(db, b, a) == "accepted")
+
+
+def _uid_team_ids(db, uid):
+    return {r[0] for r in db.execute(
+        "SELECT team_id FROM team_members WHERE uid=?", (uid,)).fetchall()}
+
+
+def _chat_cross_team(db, a, b):
+    """两人分属不同团队：双方都有团队且没有共同团队。任一方没有团队
+    （尚未入队的个人账号）不算跨团队，按本地直聊处理。"""
+    ta = _uid_team_ids(db, a)
+    tb = _uid_team_ids(db, b)
+    return bool(ta) and bool(tb) and not (ta & tb)
+
+
+async def r_chat_new(request):
+    """建聊天（dm/group）。dm 同成员集合去重复用；创建者须在目标团队（body
+    无 team 时落默认团队）；硅基成员必须已登记在 team_silicon（ext: 外部成员
+    免检）；创建者自动入会，group 建者 owner。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    db = _db(request.app)
+    typ = data.get("type") or "dm"
+    if typ not in ("dm", "group"):
+        return _json_err("会话类型只能是 dm/group")
+    team = data.get("team")
+    if not team:                                 # 没带团队：落到自己的默认团队
+        team = _ensure_default_team(db, uid)
+        if not team:
+            return _json_err("缺少团队", 400)
+    if not db.execute("SELECT 1 FROM team_members WHERE team_id=? AND uid=?",
+                      (team, uid)).fetchone():
+        return _json_err("你不在这个团队", 403)
+    raw_members = data.get("members")
+    if not isinstance(raw_members, list):
+        return _json_err("成员格式不正确", 400)
+    members = []
+    for m in raw_members:
+        m = str(m or "").strip()
+        if not m:
+            continue
+        if m.startswith("u:"):
+            # 人类成员键只收规范形 u:<int 的十进制>：拦 "u: 42"/"u:042"
+            # 这类宽松解析（否则 _mem_human_uid 会把它们当成另一个 uid 推送）。
+            rest = m[2:]
+            try:
+                if str(int(rest)) != rest:
+                    return _json_err("成员格式不正确", 400)
+            except ValueError:
+                return _json_err("成员格式不正确", 400)
+        if m not in members:
+            members.append(m)
+    me = "u:%d" % uid
+    if me not in members:
+        members.append(me)                       # 创建者必须在会话里
+    for m in members:
+        if not m.startswith("si:"):
+            continue                             # ext: 免检；u: 是账号
+        parts = m.split(":", 2)
+        if len(parts) != 3 or not db.execute(
+                "SELECT 1 FROM team_silicon WHERE team_id=? AND device_id=? AND agent_id=?",
+                (team, parts[1], parts[2])).fetchone():
+            return _json_err("硅基成员不在这个团队", 403)
+    # 好友闸按成员构成：成员集合恰好两个人类（u:）且分属不同团队、尚未成为
+    # 好友时，不论 dm/group 都要先加好友。3+ 人类、含 si:/ext: 的集合、
+    # 同团队两人：不拦。
+    pair = [_mem_human_uid(m) for m in members]
+    if (len(members) == 2 and None not in pair and pair[0] != pair[1]
+            and _chat_cross_team(db, pair[0], pair[1])
+            and not _is_friend(db, pair[0], pair[1])):
+        return _json_err("跨团队单聊需先加好友", 400)
+    want = set(members)
+    if typ == "dm":                              # 成员集合相同即同一条 dm（不限团队）
+        rows = db.execute(
+            "SELECT c.id FROM chats c WHERE c.type='dm' "
+            "AND (SELECT COUNT(*) FROM chat_members cm WHERE cm.chat_id=c.id)=?",
+            (len(want),)).fetchall()
+        for (cid,) in rows:
+            if set(_chat_members(db, cid)) == want:
+                return web.json_response({"ok": True, "chat": _chat_dict(db, cid)})
+    cid = uuid.uuid4().hex[:12]
+    now = time.time()
+    db.execute("INSERT INTO chats(id,team_id,type,title,home_device,created_by,"
+               "created,last_ts,last_text) VALUES(?,?,?,?,?,?,?,0,'')",
+               (cid, team, typ, (data.get("title") or "").strip()[:60] or None,
+                data.get("home") or None, uid, now))
+    for m in members:
+        role = "owner" if (typ == "group" and m == me) else "member"
+        db.execute("INSERT INTO chat_members(chat_id,mem_id,role,joined) VALUES(?,?,?,?)",
+                   (cid, m, role, now))
+    db.commit()
+    return web.json_response({"ok": True, "chat": _chat_dict(db, cid)})
+
+
+async def r_chats(request):
+    """我参与的聊天：按最近活动倒序，unread 为真值（已读指针之后的消息数）。
+    B1/B2/B3（2026-12-13 ACK 拍板）最小扩展：每聊天带 reads/acks（各成员已读/
+    已送达指针，缺省字段=无指针，旧前端可忽略）与 chat_state（在跑成员的当前
+    处理中态，内存态兜底重连——SSE chat_state 帧丢了还能从这里对齐）。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    me = "u:%d" % uid
+    rows = db.execute(
+        "SELECT c.id FROM chats c JOIN chat_members m ON m.chat_id=c.id "
+        "WHERE m.mem_id=? ORDER BY c.last_ts DESC, c.created DESC",
+        (me,)).fetchall()
+    chats = []
+    for (cid,) in rows:
+        d = _chat_dict(db, cid)
+        d["unread"] = _chat_unread(db, cid, me)
+        reads = {r[0]: r[1] for r in db.execute(
+            "SELECT mem_id,seq FROM chat_reads WHERE chat_id=?", (cid,)).fetchall()}
+        if reads:
+            d["reads"] = reads
+        acks = {r[0]: r[1] for r in db.execute(
+            "SELECT mem_id,seq FROM chat_acks WHERE chat_id=?", (cid,)).fetchall()}
+        if acks:
+            d["acks"] = acks
+        working = _chat_states_of(request.app, cid)
+        if working:
+            d["chat_state"] = working
+        chats.append(d)
+    return web.json_response({"ok": True, "chats": chats})
+
+
+async def r_chat_msgs(request):
+    """拉窗口：seq>since 升序最多 CHAT_WIN_N 条。body 原样字符串返回（JSON
+    解码留给客户端）；非成员 403。since 夹取 [0, _SQLITE_INT_MAX]：超大值直接
+    绑定 sqlite 会 OverflowError→500，负值无害但一并归零（同 h_chat_msgs_dev）。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    q = request.rel_url.query
+    cid = (q.get("chat") or "").strip()
+    me = "u:%d" % uid
+    if not cid or not _chat_is_member(db, cid, me):
+        return _json_err("无权访问", 403)
+    try:
+        since = max(0, min(int(q.get("since") or 0), _SQLITE_INT_MAX))
+    except (TypeError, ValueError):
+        since = 0
+    rows = db.execute(
+        "SELECT seq,sender,t,body,ts FROM chat_msgs WHERE chat_id=? AND seq>? "
+        "ORDER BY seq LIMIT ?", (cid, since, CHAT_WIN_N)).fetchall()
+    return web.json_response({"ok": True, "msgs": [
+        {"seq": r[0], "sender": r[1], "mt": r[2], "body": r[3], "ts": r[4]}
+        for r in rows]})
+
+
+def _dev_write_gate(db, request):
+    """B1/B2 设备自证写闸（_dev_gate 原样转包）：过=(dev, None)，不过=(None, Response)。
+    冻结机禁写（只读纪律同 h_chat_pending_claim）。"""
+    dev, _owner, err = _dev_gate(db, request)
+    return dev, err
+
+
+def _chat_mem_of_dev(mem, dev):
+    """mem 必须是本设备名下的 si:/ext: 成员键（B1 授权口径：设备只能替自己的
+    agent 记账）：si:<dev>:<agent> / ext:<dev>:<chan> 的第二段 == 认证设备才认，
+    其余形状（含 u: 人键）一律 None——不许越权写他人。"""
+    parts = str(mem or "").split(":", 2)
+    if len(parts) == 3 and parts[0] in ("si", "ext") and parts[1] == str(dev or ""):
+        return mem
+    return None
+
+
+def _chat_states_of(app, chat_id):
+    """某聊天的当前处理中态 {mem: state}（B3 内存态；done 即清除，这里只剩 working）。"""
+    st = app.get("chat_states")
+    if not st:
+        return {}
+    return {mem: v["state"] for (c, mem), v in st.items()
+            if c == chat_id and v.get("state")}
+
+
+async def r_chat_read(request):
+    """已读指针只前进不后退：seq 超头按当前头落库，旧值不覆盖。非成员 403。
+    B1（2026-12-13 ACK 拍板）放开写入主体：body 带 as_member=si:<dev>:<agent>（或
+    ext:）时改走设备凭证——校验 si 的 dev == 认证设备（设备只能替本设备成员记账），
+    替该成员写指针；指针前进才广播 chat_read 帧（聊天成员的发起方手机真已读标
+    靠它活）。u: 人指针路径原样（cookie/设备代理同现状）。"""
+    db = _db(request.app)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    cid = str(data.get("chat") or "").strip()
+    if not cid:
+        return _json_err("无权访问", 403)
+    as_member = str(data.get("as_member") or "").strip()
+    if as_member:
+        dev, err = _dev_write_gate(db, request)
+        if err:
+            return err
+        me = _chat_mem_of_dev(as_member, dev)
+        if not me:
+            return _json_err("只能替本设备成员记已读", 403)
+    else:
+        uid = uid_of(request)
+        if uid is None:
+            return _json_err("未登录", 401)
+        me = "u:%d" % uid
+    if not _chat_is_member(db, cid, me):
+        return _json_err("无权访问", 403)
+    try:
+        seq = int(data.get("seq") or 0)
+    except (TypeError, ValueError):
+        seq = 0
+    seq = max(0, min(seq, _chat_next_seq(db, cid) - 1))
+    row = db.execute("SELECT seq FROM chat_reads WHERE chat_id=? AND mem_id=?",
+                     (cid, me)).fetchone()
+    prev = row[0] if row else 0
+    db.execute("INSERT INTO chat_reads(chat_id,mem_id,seq) VALUES(?,?,?) "
+               "ON CONFLICT(chat_id,mem_id) DO UPDATE SET seq=MAX(seq,excluded.seq)",
+               (cid, me, seq))
+    db.commit()
+    if seq > prev:   # 指针真前进才广播：重复上报不制造帧噪声
+        await _chat_push(request.app, db, cid, {
+            "t": "chat_read", "chat": cid, "mem": me, "seq": seq,
+            "ts": time.time()})
+    return web.json_response({"ok": True})
+
+
+async def r_chat_ack(request):
+    """B2 递交回执（2026-12-13 ACK 拍板）：POST /r/chat_ack——host 注入成功后
+    凭设备凭证替本设备 si/ext 成员记「这轮消息已送达」，chat_acks 指针只前进
+    不回退；指针前进才广播 chat_ack 帧（发起方手机 out 泡「已发出→已送达」
+    阶梯靠它活）。递交只由 host 注入方报：人 cookie 不能写（401 同未登录）。
+    body {chat, mem, seq}，state 固定 delivered（其余值 400，将来扩态再放）。"""
+    db = _db(request.app)
+    dev, err = _dev_write_gate(db, request)
+    if err:
+        return err
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    cid = str(data.get("chat") or "").strip()
+    me = _chat_mem_of_dev(data.get("mem"), dev)
+    state = str(data.get("state") or "delivered")
+    if not cid or not me:
+        return _json_err("只能替本设备成员记递交回执", 403)
+    if state != "delivered":
+        return _json_err("state 只认 delivered")
+    if not _chat_is_member(db, cid, me):
+        return _json_err("无权访问", 403)
+    try:
+        seq = int(data.get("seq") or 0)
+    except (TypeError, ValueError):
+        seq = 0
+    seq = max(0, min(seq, _chat_next_seq(db, cid) - 1))
+    row = db.execute("SELECT seq FROM chat_acks WHERE chat_id=? AND mem_id=?",
+                     (cid, me)).fetchone()
+    prev = row[0] if row else 0
+    db.execute("INSERT INTO chat_acks(chat_id,mem_id,seq) VALUES(?,?,?) "
+               "ON CONFLICT(chat_id,mem_id) DO UPDATE SET seq=MAX(seq,excluded.seq)",
+               (cid, me, seq))
+    db.commit()
+    if seq > prev:
+        await _chat_push(request.app, db, cid, {
+            "t": "chat_ack", "chat": cid, "mem": me, "seq": seq,
+            "state": "delivered", "ts": time.time()})
+    return web.json_response({"ok": True})
+
+
+async def r_chat_state(request):
+    """B3 处理中态（2026-12-13 ACK 拍板）：POST /r/chat_state——host 召回回合
+    开始/结束报 {chat, mem, state: working|done, seq, epoch}。内存态即可
+    （app['chat_states']，掉线重连由 /r/chats 带当前态兜底）；done 即清除条目。
+    每帧都广播 chat_state 给聊天成员（会话头在跑灯/墙内占位卡靠它活）。鉴权同
+    chat_ack：设备凭证只替本设备 si/ext 成员报。
+    M1 顺序保护（2026-12-13 B1 评审修复轮）：host 侧 per-(chat,mem) 单调序号，
+    relay 只前进按序号应用——done 先到、working 后到的乱序包里旧序号直接丢弃
+    （不落态不广播），「done 后到 working 复活悬挂」在源头堵死。
+    Major-1（复评打回）：序号只在进程内单调——host 重启从 1 重计，台账留旧高值
+    会把新 host 的帧静默吞掉。每帧带 boot epoch：epoch 更大=新 boot，重置该键
+    台账照常应用；同 epoch 比序号只前进；epoch 更小=旧 boot 残帧丢弃。无 seq
+    （旧 host）不进闸照旧应用=四象限兼容。"""
+    db = _db(request.app)
+    dev, err = _dev_write_gate(db, request)
+    if err:
+        return err
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    cid = str(data.get("chat") or "").strip()
+    me = _chat_mem_of_dev(data.get("mem"), dev)
+    state = str(data.get("state") or "")
+    if not cid or not me:
+        return _json_err("只能替本设备成员报处理中态", 403)
+    if state not in ("working", "done"):
+        return _json_err("state 只认 working/done")
+    if not _chat_is_member(db, cid, me):
+        return _json_err("无权访问", 403)
+    try:
+        sq = int(data.get("seq") or 0)
+    except (TypeError, ValueError):
+        sq = 0
+    try:
+        ep = int(data.get("epoch") or 0)
+    except (TypeError, ValueError):
+        ep = 0
+    st = request.app.get("chat_states")
+    if st is None:
+        st = request.app["chat_states"] = {}
+    seqs = request.app.get("chat_state_seq")
+    if seqs is None:
+        seqs = request.app["chat_state_seq"] = {}
+    last = seqs.get((cid, me))
+    lep, lseq = last if isinstance(last, tuple) else (0, 0)
+    if ep and ep < lep:
+        return web.json_response({"ok": True})   # 旧 boot 残帧：丢弃（Major-1）
+    if ep and ep > lep:
+        lep, lseq = ep, 0                        # 新 boot：重置该键台账（seq 台阶清零）
+    if sq and sq <= lseq:
+        return web.json_response({"ok": True})   # 同 boot 内 late-arriving 旧序号：丢弃
+    if sq or ep:
+        seqs[(cid, me)] = (ep or lep, sq)        # 台账 {epoch, seq}（done 不清：挡复活）
+    if state == "working":
+        st[(cid, me)] = {"state": "working", "ts": time.time()}
+    else:
+        st.pop((cid, me), None)     # done：非成员键的 done 也当幂等清（无害）
+    frame = {"t": "chat_state", "chat": cid, "mem": me, "state": state,
+             "ts": time.time()}
+    if sq:
+        frame["seq"] = sq        # 前端同闸用：乱序到达的旧帧就地丢弃（M1 全链路）
+    if ep:
+        frame["epoch"] = ep      # 前端同闸用：见新 epoch 重置台账（Major-1）
+    await _chat_push(request.app, db, cid, frame)
+    return web.json_response({"ok": True})
+
+
+def _uid_devices(db, uid):
+    """某账号名下全部设备 id（在线推送 fanout；好友推送 Task 6 同用）。"""
+    return [r[0] for r in db.execute(
+        "SELECT id FROM devices WHERE owner=?", (uid,)).fetchall()]
+
+
+def _chat_trim(db, chat_id):
+    """滚动窗口有界化：按 seq 只留最近 CHAT_WIN_N 条，按时间只留
+    CHAT_WIN_DAYS 天内。两条 DELETE 各自执行（seq 与时间互不推算）。"""
+    db.execute(
+        "DELETE FROM chat_msgs WHERE chat_id=? AND seq<=("
+        "SELECT COALESCE(MAX(seq),0) FROM chat_msgs WHERE chat_id=?)-?",
+        (chat_id, chat_id, CHAT_WIN_N))
+    db.execute("DELETE FROM chat_msgs WHERE chat_id=? AND ts<?",
+               (chat_id, time.time() - CHAT_WIN_DAYS * 86400))
+
+
+async def _chat_push(app, db, chat_id, frame):
+    """在线成员推送：u: 成员按账号枚举全部设备；si:/ext: 成员按 _mem_dev 找其所在
+    开发机一并推同一 frame（终审 I3：跨机群 floor/_CHAT_WIN 靠这条 chat_msg 喂料——
+    修复前 si/ext 所在机收不到 chat_msg，跨机 floor 死路）。去重后只推 app['links']
+    里在线的，每设备一次（既是 owner 设备又是 si 成员设备不双投）。单个 ws 异常不能
+    影响其它成员。纪律闸不受影响：闸在 sender（召唤路由/floor 只认 u:），不在接收方。"""
+    links = app.get("links") or {}
+    devs = set()
+    for mem in _chat_members(db, chat_id):
+        uid = _mem_human_uid(mem)
+        if uid is not None:
+            devs.update(_uid_devices(db, uid))
+        else:
+            dev = _mem_dev(mem)              # si:/ext: → 其所在开发机
+            if dev:
+                devs.add(dev)
+    for dev in devs:
+        if links.get(dev) is None:
+            continue
+        try:
+            await _tk_push(app, dev, frame)
+        except Exception:
+            pass
+
+
+# ---------- 召唤路由 + 挂起补投（计划 D：聊天里 @ 硅基人 → 路由到其设备）----------
+
+async def _tk_push_strict(app, dev, msg):
+    """_tk_push 的严格变体（召唤链专用）：ws 不在/已关/发送异常都不吞——记日志
+    返回 False，成功才 True。chat_summon 是纯 push 无拉取兜底，推送失败必须
+    可观察：在线失败按离线挂起处理（等补投），帧绝不静默蒸发。"""
+    ws = (app.get("links") or {}).get(dev)
+    if ws is None or ws.closed:
+        print("[relay] 召唤推送失败 dev=%s：ws 不在线或已关闭" % dev, flush=True)
+        return False
+    try:
+        async with getattr(ws, "_cb_lock", asyncio.Lock()):
+            await ws.send_json(msg)
+    except Exception as e:
+        print("[relay] 召唤推送失败 dev=%s：%s" % (dev, e), flush=True)
+        return False
+    return True
+
+
+def _mem_dev(mem_id):
+    """si:<dev>:<agent_id> / ext:<dev>:<chan> → 设备 id；其它形状 None。"""
+    parts = str(mem_id or "").split(":", 2)
+    if len(parts) == 3 and parts[0] in ("si", "ext") and parts[1]:
+        return parts[1]
+    return None
+
+
+def _chat_summon_ctx(db, chat_id, seq, body):
+    """召唤帧自带上下文：窗口最近 10 条（seq 倒序取再反转），每条
+    {sender, mt, x}。本条（seq 相等）的 x 从帧内 dict 直取不重 parse——
+    body 编码不对称是既定契约（拉取是 JSON 字符串、帧内是 dict）。"""
+    rows = db.execute(
+        "SELECT seq,sender,t,body FROM chat_msgs WHERE chat_id=? AND seq<=? "
+        "ORDER BY seq DESC LIMIT 10", (chat_id, seq)).fetchall()
+    ctx = []
+    for r in reversed(rows):
+        if r[0] == seq:
+            b = body if isinstance(body, dict) else {}
+        else:
+            try:
+                b = json.loads(r[3])
+            except ValueError:
+                b = {}
+        x = b.get("x") if isinstance(b, dict) else None
+        ctx.append({"sender": r[1], "mt": r[2], "x": x if isinstance(x, str) else ""})
+    return ctx
+
+
+async def _chat_summon_route(app, db, chat_id, seq, sender, mt, body):
+    """召唤路由：人话（sender u: 且 mt=text）@ 了本聊天 si:/ext: 成员、或恰为
+    与该成员的单聊 → 向其所在开发机投 chat_summon 帧（自带 ctx，host 不回拉）；
+    推送不在线/已关/发送失败一律原帧挂 chat_pending 等 /link 上线补投（在线
+    但失败=当离线，帧绝不蒸发）。纪律闸：sender 非 u: 一律零投帧零挂起——
+    si/ext 的发言永不触发召唤（无互聊扇出）。"""
+    if not str(sender or "").startswith("u:") or mt != "text":
+        return
+    x = body.get("x") if isinstance(body, dict) else None
+    if not isinstance(x, str):
+        return
+    members = _chat_members(db, chat_id)
+    si_members = [m for m in members if m.startswith("si:") or m.startswith("ext:")]
+    if not si_members:
+        return
+    crow = db.execute("SELECT type,title FROM chats WHERE id=?", (chat_id,)).fetchone()
+    is_dm = bool(crow) and crow[0] == "dm"
+    mset = set(members)
+    hits = [m for m in si_members if m in x or (is_dm and mset == {sender, m})]
+    if not hits:
+        return
+    uid = _mem_human_uid(sender)
+    urow = db.execute("SELECT name FROM users WHERE id=?", (uid,)).fetchone() if uid else None
+    frame = {"t": "chat_summon", "chat": chat_id, "seq": seq, "sender": sender,
+             "from_name": (urow[0] if urow and urow[0] else sender),
+             "mem": hits[0], "text": x, "title": (crow[1] if crow else None),
+             "ctx": _chat_summon_ctx(db, chat_id, seq, body)}
+    parked = False
+    for m in hits:
+        dev = _mem_dev(m)
+        if not dev:
+            continue
+        f = dict(frame, mem=m)                    # 同帧按成员改 mem（一机多 agent 各归各）
+        if not await _tk_push_strict(app, dev, f):   # 不在线/已关/发送失败=当离线挂起
+            now = time.time()
+            cur = db.execute("INSERT INTO chat_pending(chat_id,seq,dev,frame,created) "
+                             "VALUES(?,?,?,?,?)",
+                             (chat_id, seq, dev, json.dumps(f, ensure_ascii=False), now))
+            pid = cur.lastrowid
+            # 帧带回挂起行 id：设备注入成功后凭它认领（送达≠领取，Task 5）
+            db.execute("UPDATE chat_pending SET frame=? WHERE id=?",
+                       (json.dumps(dict(f, pid=pid), ensure_ascii=False), pid))
+            db.execute("INSERT OR IGNORE INTO chat_pending_claims"
+                       "(pid,chat_id,seq,dev,claim,created) VALUES(?,?,?,?,'',?)",
+                       (pid, chat_id, seq, dev, now))
+            parked = True
+    if parked:
+        db.commit()
+
+
+async def _chat_pending_replay(app, db, dev):
+    """开发机 /link 上线补投：把离线期间挂起的召唤帧按投递序逐帧 push、删行，
+    并在每个「挂起全部真实送达」的聊天补一条 sys 行「<name> 已上线，挂起消息
+    已送达」+ 推给在线人类成员（挂起可见，不静默吞）。推送走严格变体：ws 中途
+    死链即停本轮、失败行保留（下次上线再补）——绝不为有残留的聊天发假回执。
+    幂等：行删即终点，重复调用零副作用。"""
+    rows = db.execute("SELECT id,chat_id,frame FROM chat_pending WHERE dev=? "
+                      "ORDER BY id", (dev,)).fetchall()
+    if not rows:
+        return
+    delivered, blocked = [], []       # 有真送达帧的聊天 / 有残留帧的聊天
+    for i, (pid, cid, frame_txt) in enumerate(rows):
+        frame = None
+        try:
+            parsed = json.loads(frame_txt)
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):   # 坏 JSON / 'null'→None / 数组等非对象形状
+            why = "损坏" if parsed is None else "形状异常"
+            print("[relay] 挂起帧%s丢弃 dev=%s id=%s" % (why, dev, pid), flush=True)
+        else:
+            frame = parsed
+        if frame is not None and not await _tk_push_strict(app, dev, frame):
+            print("[relay] 挂起补投中断 dev=%s：推送失败，余帧留待下次上线" % dev,
+                  flush=True)
+            for r2 in rows[i:]:       # 失败行起（含）全部是残留，不发假回执
+                if r2[1] not in blocked:
+                    blocked.append(r2[1])
+            break
+        db.execute("DELETE FROM chat_pending WHERE id=?", (pid,))
+        if frame is not None and cid not in delivered:
+            delivered.append(cid)
+    drow = db.execute("SELECT name FROM devices WHERE id=?", (dev,)).fetchone()
+    name = (drow[0] if drow and drow[0] else None) or dev
+    now = time.time()
+    sys_rows = []
+    for cid in delivered:
+        if cid in blocked:            # 该聊天还有帧没送达 → 「已送达」是假回执
+            continue
+        x = "%s 已上线，挂起消息已送达" % name
+        seq = _chat_next_seq(db, cid)
+        db.execute("INSERT INTO chat_msgs(chat_id,seq,sender,t,body,ts) VALUES(?,?,?,?,?,?)",
+                   (cid, seq, "sys", "sys", json.dumps({"x": x}, ensure_ascii=False), now))
+        db.execute("UPDATE chats SET last_text=?, last_ts=? WHERE id=?", (x[:60], now, cid))
+        _chat_trim(db, cid)
+        sys_rows.append((cid, seq, x))
+    db.commit()
+    for cid, seq, x in sys_rows:
+        await _chat_push(app, db, cid, {
+            "t": "chat_msg", "chat": cid, "seq": seq, "sender": "sys",
+            "mt": "sys", "body": {"x": x}, "ts": now})
+
+
+# ---------- P1.5 外部 si 收件箱（Lane A Task 5）：送达≠领取 + 身份对应 ----------
+# 设计：docs/superpowers/specs/2026-12-10-agentboss-record-model-design.md §10——
+# 送达（帧投出/挂起补投）与领取（设备认领）分开记：chat_pending 加 claim 列。
+# 补投删行是既定终点（回放行为不变），所以领取状态另存 chat_pending_claims 账本：
+# 挂起时记 pid→dev 归属，删行后仍能判行属（别的 dev 领 403）并让已领取可见。
+
+_CLAIM_IDS_MAX = 200          # 一次认领的行数上限（防刷）
+
+
+def _mem_of_source(sid, db=None):
+    """采集来源 ↔ 外部 si 身份对应（设计 §14.3「一张注册表两用」）：
+    record_sources.source_id 与外部 si 的聊天 mem_id 字符串相等一一对应。
+    纯映射（不给 db）：去空后的 source_id 即 mem_id，空 → None；
+    给了 db：注册表是身份真相——未注册的 source_id 不认（None）。"""
+    sid = str(sid or "").strip()
+    if not sid:
+        return None
+    if db is not None and not db.execute(
+            "SELECT 1 FROM record_sources WHERE source_id=?", (sid,)).fetchone():
+        return None
+    return sid
+
+
+async def h_chat_pending_claim(request):
+    """POST /api/chat_pending_claim —— 设备认领挂起消息（X-CB-Dev/X-CB-Sec 自证，
+    冻结机禁操作）。body {ids:[...]}：行属本 dev 才可领（别的 dev 的行 → 403，
+    整批零写入）；claim='<dev>@<ts>'，已领的行不改写（幂等，领取时刻=第一次）；
+    补投删行后仍可认领（账本记着归属）。未知 id 进 missing，不 500。"""
+    db = _db(request.app)
+    dev, owner, err = _dev_gate(db, request)
+    if err:
+        return err
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    ids = data.get("ids")
+    if not isinstance(ids, list) or not ids:
+        return _json_err("缺 ids")
+    if len(ids) > _CLAIM_IDS_MAX:
+        return _json_err("一次最多认领 %d 行" % _CLAIM_IDS_MAX)
+    norm = []
+    for raw in ids:
+        if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+            return _json_err("ids 必须是整数")
+        try:
+            v = int(raw)
+        except (TypeError, ValueError):
+            return _json_err("ids 必须是整数")
+        if v <= 0:
+            return _json_err("ids 必须是正整数")
+        norm.append(min(v, _SQLITE_INT_MAX))     # 超大值夹取：绑定不溢出
+    # 第一遍只读：行属判定（fail-closed——有一行不是本 dev 的就整批拒绝）
+    plan, missing = [], []
+    for pid in dict.fromkeys(norm):              # 去重保序
+        row = db.execute("SELECT dev,claim FROM chat_pending WHERE id=?",
+                         (pid,)).fetchone()
+        if row is None:
+            row = db.execute("SELECT dev,claim FROM chat_pending_claims WHERE pid=?",
+                             (pid,)).fetchone()
+        if row is None:
+            missing.append(pid)
+            continue
+        if row[0] != dev:
+            return _json_err("无权认领该挂起消息", 403)
+        plan.append((pid, row[1] or ""))
+    stamp = "%s@%d" % (dev, int(time.time()))
+    claimed = []
+    for pid, cur in plan:
+        if not cur:                              # 已领过不改写（幂等）
+            db.execute("UPDATE chat_pending SET claim=? WHERE id=? AND claim=''",
+                       (stamp, pid))
+            db.execute("UPDATE chat_pending_claims SET claim=? WHERE pid=? AND claim=''",
+                       (stamp, pid))
+        claimed.append(pid)
+    db.commit()
+    return web.json_response({"ok": True, "claimed": claimed, "missing": missing})
+
+
+async def h_chat_pending_list(request):
+    """GET /api/chat_pending_list —— 本 dev 的挂起/已领清单（只读出口，冻结机可读）。
+    每行 {id,chat,seq,claim,created,delivered}：delivered=补投已送达删行（送达），
+    claim 非空=设备已领取（领取）——送达≠领取分开记。清单不带正文帧。"""
+    db = _db(request.app)
+    dev, owner, err = _dev_gate(db, request, readonly=True)
+    if err:
+        return err
+    rows = {}
+    for pid, cid, seq, claim, created in db.execute(
+            "SELECT pid,chat_id,seq,claim,created FROM chat_pending_claims "
+            "WHERE dev=? ORDER BY pid", (dev,)).fetchall():
+        rows[pid] = {"id": pid, "chat": cid, "seq": seq, "claim": claim or "",
+                     "created": created, "delivered": True}
+    for pid, cid, seq, claim, created in db.execute(
+            "SELECT id,chat_id,seq,claim,created FROM chat_pending "
+            "WHERE dev=? ORDER BY id", (dev,)).fetchall():
+        rows[pid] = {"id": pid, "chat": cid, "seq": seq, "claim": claim or "",
+                     "created": created, "delivered": False}   # 行还在=未送达
+    return web.json_response({"ok": True, "rows": [rows[k] for k in sorted(rows)]})
+
+
+async def r_chat_send(request):
+    """发消息：成员闸 → body 必须是对象（mt='file' 只存引用元数据，文件内容
+    永不进窗口）→ seq 递增 → 落库 + chats 预览 → 裁剪 → 在线成员实时下发。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    cid = str(data.get("chat") or "").strip()
+    me = "u:%d" % uid
+    if not cid or not _chat_is_member(db, cid, me):
+        return _json_err("无权访问", 403)
+    body = data.get("body")
+    if not isinstance(body, dict):
+        return _json_err("body 必须是对象")
+    mt = str(data.get("mt") or "text")
+    now = time.time()
+    seq = _chat_next_seq(db, cid)
+    db.execute("INSERT INTO chat_msgs(chat_id,seq,sender,t,body,ts) VALUES(?,?,?,?,?,?)",
+               (cid, seq, me, mt, json.dumps(body, ensure_ascii=False), now))
+    preview = str(body.get("x") or ("[%s]" % mt))[:60]
+    db.execute("UPDATE chats SET last_text=?, last_ts=? WHERE id=?",
+               (preview, now, cid))
+    _chat_trim(db, cid)
+    db.commit()
+    await _chat_push(request.app, db, cid, {
+        "t": "chat_msg", "chat": cid, "seq": seq, "sender": me,
+        "mt": mt, "body": body, "ts": now})
+    try:   # 召唤路由（计划 D）：消息已落库，路由失败不能把发送打成 500
+        await _chat_summon_route(request.app, db, cid, seq, me, mt, body)
+    except Exception as e:
+        print("[relay] 召唤路由失败 chat=%s seq=%s: %s" % (cid, seq, e), flush=True)
+    return web.json_response({"ok": True, "seq": seq})
+
+
+_CHAT_429_SYS = {}   # chat_id -> 上次插「额度未送达」sys 行的时刻：per-chat 10 分钟去重（I5）
+
+
+async def h_chat_send_dev(request):
+    """POST /api/chat_send_dev —— 硅基人设备自证发送口（X-CB-Dev/X-CB-Sec，自证
+    写法照 h_node_agents）。host 上的 agent 回流消息走这里进聊天：sender 服务端
+    强制 si:<dev>:<agent_id>（dev 取自证头、agent 取 body，客户端传的 sender 一律
+    不算），(dev,agent_id) 必须在本机 node_agents 名册——跨设备伪造 si 身份 403。
+    冻结机 403（frozen=只读·禁止操作，闸在计量前）。mt 只收
+    {text,process,artifact}（白名单外 400）。si 发送计入 owner（该 dev
+    名下主账号；匿名机退设备档）sends_day，超限 429（主动发言刷屏闸，Task 4
+    依赖）。落库/推送与 r_chat_send 同款，但**绝不调用召唤检测**——纪律闸：
+    召唤只挂在 r_chat_send 的 uid 路径上，si/ext 发言永不触发（无互聊扇出）。"""
+    dev = (request.headers.get("X-CB-Dev") or "").strip()
+    sec = (request.headers.get("X-CB-Sec") or "").strip()
+    if not dev:
+        return _json_err("未登录或设备未选", 401)
+    db = _db(request.app)
+    drow = db.execute("SELECT secret,owner,frozen FROM devices WHERE id=?", (dev,)).fetchone()
+    if not drow or not hmac.compare_digest(drow[0], sec):
+        return _json_err("未登录或设备未选", 401)
+    if drow[2]:
+        # frozen=只读·禁止操作（隧道同款文案）；闸在计量之前——被拒的不计次
+        return _json_err("设备已冻结：只读模式，仅可查看，禁止操作", 403)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    agent = str(data.get("agent") or "").strip()
+    if not agent or not db.execute(
+            "SELECT 1 FROM node_agents WHERE device_id=? AND agent_id=?",
+            (dev, agent)).fetchone():
+        return _json_err("agent 不在这台机的名册", 403)
+    mt = str(data.get("mt") or "text")
+    if mt not in ("text", "process", "artifact"):
+        return _json_err("mt 只能是 text/process/artifact")
+    body = data.get("body")
+    if not isinstance(body, dict):
+        return _json_err("body 必须是对象")
+    sender = "si:%s:%s" % (dev, agent)
+    cid = str(data.get("chat") or "").strip()
+    if not cid or not _chat_is_member(db, cid, sender):
+        return _json_err("无权访问", 403)
+    subj = subject_of(db, drow[1], dev)   # 计量主体：owner 名下主账号（匿名机=设备）
+    cap = int(plan_limits(db, subj).get("sends_day") or 0)
+    used = sends_used(db, subj)
+    if cap and used >= cap:
+        print("[relay] si send over subj=%s dev=%s used=%d cap=%d"
+              % (subj, str(dev)[:8], used, cap), flush=True)
+        # I5：429 聊天内可见——插一条 sys 行（与补投 sys 行同款落库/预览/trim/push），
+        # per-chat 10 分钟去重（内存 dict）防刷屏。si 消息本身不落库不计次；403/其他码
+        # 维持原样（host 有日志 + I4 自愈）。
+        now = time.time()
+        last = _CHAT_429_SYS.get(cid)
+        if last is None or now - last >= 600:
+            _CHAT_429_SYS[cid] = now
+            x = "硅基人消息未送达：账号发送额度已用完"
+            seq = _chat_next_seq(db, cid)
+            db.execute("INSERT INTO chat_msgs(chat_id,seq,sender,t,body,ts) VALUES(?,?,?,?,?,?)",
+                       (cid, seq, "sys", "sys", json.dumps({"x": x}, ensure_ascii=False), now))
+            db.execute("UPDATE chats SET last_text=?, last_ts=? WHERE id=?", (x[:60], now, cid))
+            _chat_trim(db, cid)
+            db.commit()
+            await _chat_push(request.app, db, cid, {
+                "t": "chat_msg", "chat": cid, "seq": seq, "sender": "sys",
+                "mt": "sys", "body": {"x": x}, "ts": now})
+        return web.json_response(
+            {"ok": False, "limit": "sends", "sends": {"used": used, "cap": cap},
+             "error": "今天的消息额度已用完（%d 条），明天恢复" % cap}, status=429)
+    use_act(db, subj, _min_now(), "relay", dev=dev, act="发消息",
+            path="/api/chat_send_dev")    # 计入 owner 档：sends_used 就读这张表
+    now = time.time()
+    seq = _chat_next_seq(db, cid)
+    db.execute("INSERT INTO chat_msgs(chat_id,seq,sender,t,body,ts) VALUES(?,?,?,?,?,?)",
+               (cid, seq, sender, mt, json.dumps(body, ensure_ascii=False), now))
+    # B4c（2026-12-13 ACK 拍板批次 2）：no_reply 结构化空回复——预览说人话，别落「[text]」
+    if mt == "text" and body.get("type") == "no_reply":
+        preview = "（这轮没有文字回复）"
+    else:
+        preview = str(body.get("x") or ("[%s]" % mt))[:60]
+    db.execute("UPDATE chats SET last_text=?, last_ts=? WHERE id=?",
+               (preview, now, cid))
+    _chat_trim(db, cid)
+    db.commit()
+    await _chat_push(request.app, db, cid, {
+        "t": "chat_msg", "chat": cid, "seq": seq, "sender": sender,
+        "mt": mt, "body": body, "ts": now})
+    return web.json_response({"ok": True, "seq": seq})
+
+
+def _chat_dev_member(db, chat_id, dev):
+    """设备成员闸（chat_msgs_dev 专用）：该设备名下任一 si:<dev>:* 在 chat_members。
+    不用 SQL LIKE——dev 里带 %/_ 会被当通配符，拉全量成员自己比前缀最稳。"""
+    for (m,) in db.execute(
+            "SELECT mem_id FROM chat_members WHERE chat_id=?", (chat_id,)).fetchall():
+        p = str(m or "").split(":", 2)
+        if len(p) == 3 and p[0] == "si" and p[1] == dev:
+            return True
+    return False
+
+
+# P1.5-L3 书记 sys 行（聊天派活入账的可见面）：书记不以聊天身份发言（房间线
+# 同款隐形），入账结果/失败提示走 sys 行。防刷=per-chat 最小间隔（内存 dict）。
+_SYS_NOTE_MAX = 500        # 多行合并的上限（书记一轮可能带回填+失败提示几行）
+_SYS_NOTE_GAP = 3.0
+_SYS_NOTE_LAST = {}        # chat_id -> monotonic
+
+
+async def h_chat_sys_note(request):
+    """POST /api/chat_sys_note {chat,text} —— 书记聊天可见面（设备自证）：
+    往一个「本机在场」的聊天插一条 sys 行（sender=sys，与额度 429 / 挂起补投
+    sys 行同款落库/预览/trim/push）。在场=设备 owner 是成员 或 本机名下任一
+    si 是成员（设备自证已是账号级信任，书记在群主设备上）。frozen 机拒
+    （写操作）；text 上限 _SYS_NOTE_MAX 不截断；per-chat _SYS_NOTE_GAP 秒
+    最小间隔防刷。只复用 chat_msgs 既有路径，不新建表；正文内容不进日志。"""
+    db = _db(request.app)
+    dev, owner, err = _dev_gate(db, request)
+    if err:
+        return err
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    cid = str(data.get("chat") or "").strip()
+    text = str(data.get("text") or "").strip()
+    if not cid or not text:
+        return _json_err("缺 chat/text")
+    if not db.execute("SELECT 1 FROM chats WHERE id=?", (cid,)).fetchone():
+        return _json_err("聊天不存在", 404)
+    if not (_chat_is_member(db, cid, "u:%d" % (owner or 0))
+            or _chat_dev_member(db, cid, dev)):
+        return _json_err("本机不在该聊天", 403)
+    if len(text) > _SYS_NOTE_MAX:
+        return _json_err("text 过长（上限 %d，不截断）" % _SYS_NOTE_MAX)
+    now = time.monotonic()
+    if now - _SYS_NOTE_LAST.get(cid, 0.0) < _SYS_NOTE_GAP:
+        return _json_err("sys 行太密，稍后再试", 429)
+    _SYS_NOTE_LAST[cid] = now
+    ts = time.time()
+    seq = _chat_next_seq(db, cid)
+    db.execute("INSERT INTO chat_msgs(chat_id,seq,sender,t,body,ts) VALUES(?,?,?,?,?,?)",
+               (cid, seq, "sys", "sys", json.dumps({"x": text}, ensure_ascii=False), ts))
+    db.execute("UPDATE chats SET last_text=?, last_ts=? WHERE id=?", (text[:60], ts, cid))
+    _chat_trim(db, cid)
+    db.commit()
+    await _chat_push(request.app, db, cid, {
+        "t": "chat_msg", "chat": cid, "seq": seq, "sender": "sys",
+        "mt": "sys", "body": {"x": text}, "ts": ts})
+    return web.json_response({"ok": True, "seq": seq})
+
+
+async def h_chat_msgs_dev(request):
+    """GET /api/chat_msgs_dev?chat=<cid>&since=<seq> —— P1.5 home 账本补齐出口
+    （设备自证 X-CB-Dev/X-CB-Sec，鉴权写法照 h_chat_send_dev 头部；只读路由，
+    冻结机也能拉——frozen=只读·禁止操作，拉是读不是操作，同 h_plan 口径）。
+    形状同 r_chat_msgs：{ok,msgs:[{seq,sender,mt,body,ts}]}，body 原样 JSON
+    字符串（解码留给客户端）。成员闸=_chat_dev_member：owner 人在会话不算数，
+    闸认 si:<dev>:*（host 只要有任一 agent 在会话里就有资格拉窗口补账本）。"""
+    dev = (request.headers.get("X-CB-Dev") or "").strip()
+    sec = (request.headers.get("X-CB-Sec") or "").strip()
+    if not dev:
+        return _json_err("未登录或设备未选", 401)
+    db = _db(request.app)
+    drow = db.execute("SELECT secret FROM devices WHERE id=?", (dev,)).fetchone()
+    if not drow or not hmac.compare_digest(str(drow[0] or ""), sec):
+        return _json_err("未登录或设备未选", 401)
+    q = request.rel_url.query
+    cid = (q.get("chat") or "").strip()
+    if not cid or not _chat_dev_member(db, cid, dev):
+        return _json_err("无权访问", 403)
+    try:
+        since = max(0, min(int(q.get("since") or 0), _SQLITE_INT_MAX))
+    except (TypeError, ValueError):
+        since = 0
+    rows = db.execute(
+        "SELECT seq,sender,t,body,ts FROM chat_msgs WHERE chat_id=? AND seq>? "
+        "ORDER BY seq LIMIT ?", (cid, since, CHAT_WIN_N)).fetchall()
+    return web.json_response({"ok": True, "msgs": [
+        {"seq": r[0], "sender": r[1], "mt": r[2], "body": r[3], "ts": r[4]}
+        for r in rows]})
+
+
+# ---------- P1.5 采集最小面（Lane A Task 1）：来源注册表 + 统一信封 ----------
+# 设计：docs/superpowers/specs/2026-12-10-agentboss-record-model-design.md §3——
+# 新增来源=注册表加一行配置不改代码；信封 UNIQUE(source_id,source_msg_id) 幂等；
+# 红线=密钥文件路径成分确定性拦截（代码活，不是 agent 活），命中=拒绝+说明理由。
+
+_RECORD_DENY = ("token", ".env", "secrets.xcconfig", ".db", ".sqlite")
+_RECORD_BODY_MAX = 64 * 1024   # 信封 body 内联上限；超限要么拒绝要么转 attach_refs，不静默截断
+_RECORD_REFS_MAX = 2048        # attach_refs 指针长度上限：引用是路径/键，不是原文的第二容器
+
+
+def _record_redline_hit(*texts):
+    """红线 denylist：对每段文本按路径/名称成分（/ 与 \\ 切分）做大小写不敏感
+    匹配。token 按点分段精确命中（token.txt 拦、tokenizer 不拦）；带点禁词按
+    扩展形态命中（.sqlite 也拦 .sqlite3，*.sqlite* 口径）。命中=True——
+    密钥文件永不进采集，宁拒勿收。"""
+    for t in texts:
+        if not t:
+            continue
+        for comp in re.split(r"[\\/]+", str(t).lower()):
+            if not comp:
+                continue
+            parts = comp.split(".")
+            for bad in _RECORD_DENY:
+                if bad.startswith("."):                       # .env/.db/.sqlite
+                    if any(s == bad[1:] or s.startswith(bad[1:]) for s in parts[1:]):
+                        return True
+                elif "." in bad:                              # secrets.xcconfig
+                    if comp == bad or comp.endswith(bad):
+                        return True
+                else:                                         # token
+                    if comp == bad or bad in parts:
+                        return True
+    return False
+
+
+def _dev_gate(db, request, readonly=False):
+    """采集面的设备自证闸（h_chat_send_dev 头部同款）：hmac.compare_digest 比
+    secret，frozen 先闸（只读·禁止操作，闸在任何写入之前）。过=(dev, owner, None)，
+    不过=(None, None, Response)。readonly=True 给只读出口用（拉台账是读不是操作，
+    冻结机可读，同 h_chat_msgs_dev / h_plan 口径）。"""
+    dev = (request.headers.get("X-CB-Dev") or "").strip()
+    sec = (request.headers.get("X-CB-Sec") or "").strip()
+    if not dev:
+        return None, None, _json_err("未登录或设备未选", 401)
+    row = db.execute("SELECT secret,owner,frozen FROM devices WHERE id=?", (dev,)).fetchone()
+    if not row or not hmac.compare_digest(str(row[0] or ""), sec):
+        return None, None, _json_err("未登录或设备未选", 401)
+    if row[2] and not readonly:
+        return None, None, _json_err("设备已冻结：只读模式，仅可查看，禁止操作", 403)
+    return dev, row[1], None
+
+
+def _record_env_store(db, sid, data):
+    """信封落库共用段（设备自证 / 人 cookie 手动导入同款）：去重键 → 红线 →
+    64KB 上限 → INSERT OR IGNORE。撞键=幂等成功回 dup=True，不落第二行不算失败。"""
+    mid = str(data.get("source_msg_id") or "").strip()
+    if not mid:
+        return _json_err("缺 source_msg_id（来源内唯一 ID，去重键）")
+    body = data.get("body")
+    if body is None:
+        body = ""
+    if not isinstance(body, str):
+        return _json_err("body 必须是字符串")
+    refs = str(data.get("attach_refs") or "")
+    if _record_redline_hit(body, refs):
+        print("[relay] 采集红线拦截 source=%s mid=%s" % (sid, mid[:40]), flush=True)
+        return _json_err("红线拦截：原文/引用含密钥文件路径成分（token/.env/secrets.xcconfig/"
+                         "*.db/*.sqlite），密钥文件永不进采集")
+    if len(refs) > _RECORD_REFS_MAX:
+        return _json_err("attach_refs 过长（引用指针即可，别塞原文）")
+    if len(body.encode("utf-8")) > _RECORD_BODY_MAX:
+        if not refs:
+            return _json_err("body 超过 64KB 内联上限：原文留在本机，信封改带 attach_refs 引用")
+        body = ""   # 转引用路径：大原文留 home 节点，信封只留指针（不静默截断）
+    now = time.time()
+    try:
+        rat = float(data.get("recorded_at"))
+    except (TypeError, ValueError):
+        rat = now
+    # P1.5-L0 时间线可选字段：精度/可见度越枚举 400（不猜不纠正）；end_at 给了
+    # 就得是数字（时间段终点，不给=0 时间点）；rel_group 只存不解释。都只在
+    # 有效载荷上生效——去重/幂等语义零改动（撞键仍 INSERT OR IGNORE 回 dup）。
+    end_at = data.get("end_at")
+    if end_at in (None, ""):
+        end_at = 0.0
+    else:
+        try:
+            end_at = float(end_at)
+        except (TypeError, ValueError):
+            return _json_err("end_at 必须是数字时间戳（时间段终点；不给=时间点）")
+    precision = str(data.get("precision") or "")
+    if precision not in ("", "s", "min", "day"):
+        return _json_err("precision 只能是 ''/s/min/day（时间精度如实保留，不伪造）")
+    rel_group = str(data.get("rel_group") or "")[:64]
+    visibility = str(data.get("visibility") or "team")
+    if visibility not in ("team", "private"):
+        return _json_err("visibility 只能是 team/private")
+    # dup 探测在 REPLACE 前做（REPLACE 的 rowcount 区分不了 insert/replace）；
+    # 采集端把 dup 标志当「重试无害」的回执，语义保留
+    dup = db.execute("SELECT 1 FROM record_envelopes WHERE source_id=? AND source_msg_id=?",
+                     (sid, mid)).fetchone() is not None
+    # OR REPLACE（裁决 2026-12-11）：UNIQUE 键=(source_id,source_msg_id)=同一事件的
+    # 同一条记录；采集端修了元数据 bug（ASR happened_at 落空→错标采集时刻）后重推，
+    # IGNORE 会把错行永远钉在库里且无法自愈。重述同 id=管线幂等修正，不是改历史——
+    # 「时间线只增不改」防的是 UI/agent 改写已发布事件，采集端对同 id 的元数据
+    # 纠正不在此列；id 不同的新事件仍是追加，删除无门。
+    cur = db.execute(
+        "INSERT OR REPLACE INTO record_envelopes(id,source_id,member,recorded_at,type,body,"
+        "attach_refs,source_msg_id,created,end_at,precision,rel_group,visibility) "
+        "VALUES((SELECT id FROM record_envelopes WHERE source_id=? AND source_msg_id=?),"
+        "?,?,?,?,?,?,?,?,?,?,?,?)",
+        (sid, mid, sid, str(data.get("member") or ""), rat,
+         str(data.get("type") or "message")[:20], body, refs, mid, now,
+         end_at, precision, rel_group, visibility))
+    db.commit()
+    if cur.rowcount:
+        return web.json_response({"ok": True, **({"dup": True} if dup else {})})
+    return web.json_response({"ok": True, "dup": True})
+
+
+async def h_record_source_add(request):
+    """POST /api/record_source_add —— 注册采集来源（设备自证 X-CB-Dev/X-CB-Sec）。
+    幂等：同 (source_id,owner,dev) 重复注册=ok；别人占的 id=403。来源自己的
+    secret 服务端签发只落库（外部来源凭据的壳，P1.5 投递走设备自证），
+    响应/日志永不回显。红线：name/source_id 含密钥文件路径成分=400。"""
+    db = _db(request.app)
+    dev, owner, err = _dev_gate(db, request)
+    if err:
+        return err
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    sid = str(data.get("source_id") or "").strip()
+    name = str(data.get("name") or "")[:80]
+    kind = str(data.get("kind") or "api")[:20]
+    delivery = str(data.get("delivery") or "push")[:20]
+    if not sid:
+        return _json_err("缺 source_id")
+    if _record_redline_hit(sid, name, delivery):
+        print("[relay] 采集红线拦截 source_add id=%s name=%s" % (sid[:40], name[:40]),
+              flush=True)
+        return _json_err("红线拦截：来源 name/id 含密钥文件路径成分（token/.env/"
+                         "secrets.xcconfig/*.db/*.sqlite），密钥文件永不进采集")
+    row = db.execute("SELECT owner_uid,dev FROM record_sources WHERE source_id=?", (sid,)).fetchone()
+    if row:
+        if row[0] != owner or row[1] != dev:
+            return _json_err("来源 id 已被占用", 403)
+        return web.json_response({"ok": True, "source_id": sid})   # 幂等
+    db.execute("INSERT INTO record_sources(source_id,name,kind,owner_uid,dev,secret,"
+               "delivery,perms,enabled,created) VALUES(?,?,?,?,?,?,?,?,1,?)",
+               (sid, name, kind, owner, dev, secrets.token_hex(16), delivery,
+                "push-only", time.time()))
+    db.commit()
+    return web.json_response({"ok": True, "source_id": sid})
+
+
+async def h_record_push(request):
+    """POST /api/record_push —— 统一信封投递（设备自证，外部来源默认只投不读）。
+    来源必须已注册且 enabled；投递设备须是注册设备或其 owner 名下。去重/红线/
+    64KB 见 _record_env_store。"""
+    db = _db(request.app)
+    dev, owner, err = _dev_gate(db, request)
+    if err:
+        return err
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    sid = str(data.get("source_id") or "").strip()
+    row = db.execute("SELECT owner_uid,dev,enabled FROM record_sources "
+                     "WHERE source_id=?", (sid,)).fetchone()
+    if not row:
+        return _json_err("来源未注册", 404)
+    if not row[2]:
+        return _json_err("来源已停用", 403)
+    if row[1] != dev and row[0] != owner:
+        return _json_err("无权投递该来源", 403)
+    return _record_env_store(db, sid, data)
+
+
+async def r_record_push(request):
+    """POST /r/record_push —— 手机/网页手动导入（人 cookie 会话，uid_of 鉴权；
+    B 车道 UI 消费）。落 owner 的 manual source（缺才建），信封路径与设备自证同款。
+    并发首推：两个请求同时过了 SELECT 缺建检查 → INSERT 撞 source_id 主键；
+    IntegrityError=另一边已建好，继续走信封落库（幂等：信封层还有
+    UNIQUE(source_id,source_msg_id) 兜重复），不给用户回 500。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    sid = "manual-u%d" % uid
+    if not db.execute("SELECT 1 FROM record_sources WHERE source_id=?", (sid,)).fetchone():
+        try:
+            db.execute("INSERT INTO record_sources(source_id,name,kind,owner_uid,dev,secret,"
+                       "delivery,perms,enabled,created) VALUES(?,?,?,?,?,?,?,?,1,?)",
+                       (sid, "手动导入", "manual", uid, "", secrets.token_hex(16),
+                        "push", "push-only", time.time()))
+            db.commit()
+        except sqlite3.IntegrityError:
+            db.rollback()   # 并发首推撞主键=另一边已建好，source 已在，继续落信封
+    return _record_env_store(db, sid, data)
+
+
+# ---------- P2 同步引擎车道一（2026-12-12）：记录副本通道 ----------
+# host 间副本同步经中继转发：中继只存结构化记录和水位元数据，账号归属跟设备
+# owner 走（h_record_push 同款 _dev_gate 鉴权）。通道层不判重——同一条内容重复
+# put 产生新 seq 不炸不拦，判重收敛在 host 账本层；加密是后续车道，这里明文。
+
+_SYNC_REC_MAX = 65536    # 单条记录内联上限（字节；超了 400 可见错误，不静默截断）
+_SYNC_PULL_MAX = 200     # sync_since 单次拉取上限
+
+
+async def h_sync_put(request):
+    """POST /api/sync_put {kind, records:[jsonstr]} —— 按 (账号,kind) 追加记录，
+    返回新 seq 列表。整批先校验后落库（混一条超长的整批 400 零写入）；
+    空列表=no-op 回 ok+空 seqs。"""
+    db = _db(request.app)
+    dev, owner, err = _dev_gate(db, request)
+    if err:
+        return err
+    if owner is None:
+        return _json_err("匿名设备无账号归属，记录副本通道按账号隔离", 403)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    kind = str(data.get("kind") or "").strip()
+    if not kind:
+        return _json_err("缺 kind")
+    records = data.get("records")
+    if not isinstance(records, list):
+        return _json_err("records 必须是列表（元素为 JSON 字符串）")
+    for rec in records:
+        if not isinstance(rec, str):
+            return _json_err("records 元素必须是字符串（JSON 串）")
+        if len(rec.encode("utf-8")) > _SYNC_REC_MAX:
+            return _json_err("单条记录超过 64KB 内联上限：原文留在本机账本，别整条塞通道")
+    acct = str(owner)
+    now = time.time()
+    seqs = []
+    for rec in records:
+        cur = db.execute("INSERT INTO sync_records(account_uid,kind,rec,from_dev,created) "
+                         "VALUES(?,?,?,?,?)", (acct, kind, rec, dev, now))
+        seqs.append(cur.lastrowid)
+    db.commit()
+    return web.json_response({"ok": True, "seqs": seqs})
+
+
+async def h_sync_since(request):
+    """GET /api/sync_since?kind=<k>&after=<seq>&limit=<n> —— 按 (账号,kind) 拉取
+    seq>after 的记录升序（limit 默认 200、上限 200）。纯读出口（readonly=True，
+    冻结机可拉，同 h_chat_msgs_dev 口径）；after 溢出/负值/非数字一律夹取不 500。"""
+    db = _db(request.app)
+    dev, owner, err = _dev_gate(db, request, readonly=True)
+    if err:
+        return err
+    if owner is None:
+        return _json_err("匿名设备无账号归属，记录副本通道按账号隔离", 403)
+    q = request.rel_url.query
+    kind = (q.get("kind") or "").strip()
+    if not kind:
+        return _json_err("缺 kind")
+    try:
+        after = int(q.get("after") or 0)
+    except (TypeError, ValueError):
+        after = 0
+    after = max(0, min(after, 2 ** 63 - 1))   # sqlite 绑定溢出夹取（同 h_chat_msgs_dev）
+    try:
+        limit = int(q.get("limit") or _SYNC_PULL_MAX)
+    except (TypeError, ValueError):
+        limit = _SYNC_PULL_MAX
+    limit = max(1, min(limit, _SYNC_PULL_MAX))
+    rows = db.execute("SELECT seq,rec,from_dev,created FROM sync_records "
+                      "WHERE account_uid=? AND kind=? AND seq>? ORDER BY seq LIMIT ?",
+                      (str(owner), kind, after, limit)).fetchall()
+    return web.json_response({"ok": True, "records": [
+        {"seq": r[0], "rec": r[1], "from_dev": r[2], "created": r[3]} for r in rows]})
+
+
+async def h_sync_ack(request):
+    """POST /api/sync_ack {kind, seq} —— 上报消费水位（按 设备×(账号,kind) 存）。
+    seq 越过该账号该类当前最大 seq → 400（游标不许跳过没拉过的记录）；该类还没
+    条目只认 0；设备自己的游标允许往回指（重放场景）。水位只是元数据，不动记录。"""
+    db = _db(request.app)
+    dev, owner, err = _dev_gate(db, request)
+    if err:
+        return err
+    if owner is None:
+        return _json_err("匿名设备无账号归属，记录副本通道按账号隔离", 403)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    kind = str(data.get("kind") or "").strip()
+    if not kind:
+        return _json_err("缺 kind")
+    try:
+        seq = int(data.get("seq"))
+    except (TypeError, ValueError):
+        return _json_err("seq 必须是整数")
+    seq = max(0, min(seq, 2 ** 63 - 1))
+    acct = str(owner)
+    row = db.execute("SELECT MAX(seq) FROM sync_records WHERE account_uid=? AND kind=?",
+                     (acct, kind)).fetchone()
+    max_seq = row[0] if row and row[0] is not None else 0
+    if seq > max_seq:
+        return _json_err("ack 水位 %d 超过该账号该类当前最大 seq %d：游标不许越过没拉过的记录"
+                         % (seq, max_seq))
+    db.execute("INSERT INTO sync_watermark(account_uid,kind,dev,seq) VALUES(?,?,?,?) "
+               "ON CONFLICT(account_uid,kind,dev) DO UPDATE SET seq=excluded.seq",
+               (acct, kind, dev, seq))
+    db.commit()
+    return web.json_response({"ok": True})
+
+
+async def r_timeline(request):
+    """GET /r/timeline?from=&to=&source=&member=&type=&limit=&source_cap= —— P1.5-L0
+    时间线最小面读口（手机人 cookie / 桌面 h_r_proxy 设备头都过 uid_of，owner 口径一致）。
+    一条以主人为中心的时间轴：按发生时间（recorded_at，空落 created）倒序，来源/
+    成员/类型只是标签过滤；from/to 卡发生时间窗；limit 默认 200 上限 500；返回
+    发生/入账双时间 + end_at/precision/rel_group/visibility。
+    每源帽（P1.5-L9a）：单来源最多贡献 source_cap 条（默认 100；clamp 1..500，
+    非数字回默认）——帽在可见圈+private 硬滤+显式过滤之后编号（ROW_NUMBER 窗口），
+    即「过滤后的每源最新 N 条」，防单来源流水刷穿全局窗口；limit 仍是全局总帽，
+    排序语义不变。
+    可见范围=自己名下来源 + 与自己同团队的来源主人名下；visibility=private 的行
+    只有来源主人本人拿得到（team 角色即使显式带过滤参数也滤掉——硬边界在 SQL，
+    不在 UI）。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    q = request.rel_url.query
+
+    def _flt(key):
+        v = (q.get(key) or "").strip()
+        return v or None
+
+    def _t(key):
+        try:
+            return float(q.get(key))
+        except (TypeError, ValueError):
+            return None
+
+    try:
+        limit = int(q.get("limit") or 200)
+    except (TypeError, ValueError):
+        limit = 200
+    limit = max(1, min(limit, 500))
+    t_from, t_to = _t("from"), _t("to")
+    # 可见的主人集合：自己 + 与自己共享任一团队的账号（团队=可见圈，owner 之外
+    # 的角色也在圈内，但 private 行被 WHERE 硬滤，谁都不是例外）
+    teams = [r[0] for r in db.execute(
+        "SELECT team_id FROM team_members WHERE uid=?", (uid,)).fetchall()]
+    owners = {uid}
+    if teams:
+        marks = ",".join("?" * len(teams))
+        for (o,) in db.execute("SELECT DISTINCT uid FROM team_members "
+                               "WHERE team_id IN (%s)" % marks, teams).fetchall():
+            owners.add(o)
+    tkey = "(CASE WHEN e.recorded_at>0 THEN e.recorded_at ELSE e.created END)"
+    # 每源帽（P1.5-L9a）：内层先过可见圈+private 硬滤+显式过滤，再按源编
+    # ROW_NUMBER（每源发生时间倒序），外层 rn<=source_cap——单来源最多贡献 N 条，
+    # 「主人的一天」不被单来源 16k 信封流水刷穿；全局排序与总帽 limit 语义不变。
+    try:
+        source_cap = int(q.get("source_cap") or 100)
+    except (TypeError, ValueError):
+        source_cap = 100
+    source_cap = max(1, min(source_cap, 500))
+    sql = ("SELECT id,source_id,source_name,member,recorded_at,created,end_at,"
+           "precision,rel_group,visibility,type,body,attach_refs FROM ("
+           "SELECT e.id,e.source_id,s.name AS source_name,e.member,e.recorded_at,"
+           "e.created,e.end_at,e.precision,e.rel_group,e.visibility,e.type,e.body,"
+           "e.attach_refs,%s AS _tkey,ROW_NUMBER() OVER (PARTITION BY e.source_id "
+           "ORDER BY %s DESC,e.id DESC) AS rn "
+           "FROM record_envelopes e JOIN record_sources s ON s.source_id=e.source_id "
+           "WHERE s.owner_uid IN (%s) AND (s.owner_uid=? OR "
+           "COALESCE(e.visibility,'team')<>'private')" % (tkey, tkey, ",".join("?" * len(owners))))
+    args = sorted(owners) + [uid]
+    for col, val in (("e.source_id", _flt("source")), ("e.member", _flt("member")),
+                     ("e.type", _flt("type"))):
+        if val:
+            sql += " AND %s=?" % col
+            args.append(val)
+    if t_from is not None:
+        sql += " AND %s>=?" % tkey
+        args.append(t_from)
+    if t_to is not None:
+        sql += " AND %s<=?" % tkey
+        args.append(t_to)
+    sql += ") WHERE rn<=? ORDER BY _tkey DESC,id DESC LIMIT ?"
+    args += [source_cap, limit]
+    rows = db.execute(sql, args).fetchall()
+    return web.json_response({"ok": True, "items": [
+        {"id": r[0], "source_id": r[1], "source_name": r[2], "member": r[3],
+         "recorded_at": r[4], "created": r[5], "end_at": r[6], "precision": r[7],
+         "rel_group": r[8], "visibility": r[9], "type": r[10], "body": r[11],
+         "attach_refs": r[12]} for r in rows]})
+
+
+async def r_timeline_one(request):
+    """GET /r/timeline/{id} —— P1.5-L8 时间线单读口：点开一条看全文+完整字段。
+    鉴权/可见口径与列表完全同源（uid_of：人 cookie / 桌面设备头都过；可见圈=
+    自己名下 + 同团队来源主人名下；visibility=private 只有来源主人本人拿得到）。
+    不存在 / 圈子外 / private 越权一律同一句「无此记录」404——不泄露存在性。
+    单条无分页无 limit；body 本来就全量（列表的 500 字帽只在 UI 渲染侧）。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    try:
+        eid = int(request.match_info["id"])
+    except (TypeError, ValueError):
+        return _json_err("无此记录", 404)
+    row = db.execute(
+        "SELECT e.id,e.source_id,s.owner_uid,s.name,e.member,e.recorded_at,e.created,"
+        "e.end_at,e.precision,e.rel_group,e.visibility,e.type,e.body,e.attach_refs,"
+        "e.source_msg_id FROM record_envelopes e "
+        "JOIN record_sources s ON s.source_id=e.source_id WHERE e.id=?", (eid,)).fetchone()
+    vis_ok = False
+    if row:
+        owner = row[2]
+        if owner == uid:
+            vis_ok = True
+        else:
+            teams = [r[0] for r in db.execute(
+                "SELECT team_id FROM team_members WHERE uid=?", (uid,)).fetchall()]
+            if teams:
+                marks = ",".join("?" * len(teams))
+                vis_ok = db.execute(
+                    "SELECT 1 FROM team_members WHERE team_id IN (%s) AND uid=?" % marks,
+                    teams + [owner]).fetchone() is not None
+    # private 仅来源主人（COALESCE 口径同列表：空=team）；不在可见圈 / private
+    # 越权 / 真不存在一律同一句 404，不泄露存在性
+    if (not row) or (not vis_ok) or ((row[10] or "team") == "private" and row[2] != uid):
+        return _json_err("无此记录", 404)
+    return web.json_response({"ok": True, "item": {
+        "id": row[0], "source_id": row[1], "source_name": row[3], "member": row[4],
+        "recorded_at": row[5], "created": row[6], "end_at": row[7], "precision": row[8],
+        "rel_group": row[9], "visibility": row[10], "type": row[11], "body": row[12],
+        "attach_refs": row[13], "source_msg_id": row[14]}})
+
+
+async def r_briefing(request):
+    """POST /r/briefing {mem, text} —— P1.5-L4 早报送达口（dev 鉴权：/r/briefing 已进
+    _DEV_UID_PATHS 白名单，uid_of 无 cookie 时认设备头）。host 每天把汇总好的早报文本
+    交进来：mem 必须是「本机名下 si」（si:<本设备>:<agent>，agent 在本机 node_agents
+    名册，403 否则）且与 owner 同队（team_silicon ∩ owner 团队非空，403 否则）→
+    按「成员集合=owner+mem」找/建 DM（照 r_chat_new 的 dm 去重手法，不限团队）→
+    以 mem 身份把 text 发进 DM（落库/预览/trim/在线下发与 h_chat_send_dev 同款；
+    绝不调召唤路由——si 发言不触发召唤是既有纪律闸，这里同源）。回 {ok, chat_id}。
+    一天一条的简报面：不走 sends_day 计量（那是刷屏闸，本口不构成刷屏面）；
+    落地=普通聊天消息躺着，无任何额外推送。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    dev = (request.headers.get("X-CB-Dev") or "").strip()
+    sec = (request.headers.get("X-CB-Sec") or "").strip()
+    drow = db.execute("SELECT secret,owner,frozen FROM devices WHERE id=?",
+                      (dev,)).fetchone() if dev else None
+    if not drow or not hmac.compare_digest(str(drow[0] or ""), sec):
+        return _json_err("未登录或设备未选", 401)
+    if drow[1] != uid:
+        return _json_err("设备不属于当前账号", 403)
+    if drow[2]:
+        return _json_err("设备已冻结：只读模式，仅可查看，禁止操作", 403)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    mem = str(data.get("mem") or "").strip()
+    text = data.get("text")
+    if not mem or not isinstance(text, str) or not text.strip():
+        return _json_err("缺 mem/text")
+    parts = mem.split(":", 2)
+    agent = parts[2] if (len(parts) == 3 and parts[0] == "si") else ""
+    if not dev or not agent or parts[1] != dev:
+        return _json_err("mem 不是本机名下硅基人", 403)
+    if not db.execute("SELECT 1 FROM node_agents WHERE device_id=? AND agent_id=?",
+                      (dev, agent)).fetchone():
+        return _json_err("mem 不是本机名下硅基人", 403)
+    row = db.execute(
+        "SELECT ts.team_id FROM team_silicon ts WHERE ts.device_id=? AND ts.agent_id=? "
+        "AND EXISTS (SELECT 1 FROM team_members tm WHERE tm.team_id=ts.team_id "
+        "AND tm.uid=?) ORDER BY ts.team_id LIMIT 1", (dev, agent, uid)).fetchone()
+    if not row:
+        return _json_err("mem 与你不共队", 403)
+    me = "u:%d" % uid
+    want = {me, mem}
+    cid = None
+    for (c,) in db.execute(
+            "SELECT c.id FROM chats c WHERE c.type='dm' "
+            "AND (SELECT COUNT(*) FROM chat_members cm WHERE cm.chat_id=c.id)=2").fetchall():
+        if set(_chat_members(db, c)) == want:    # 成员集合相同即同一条 dm（同 r_chat_new）
+            cid = c
+            break
+    if not cid:
+        cid = uuid.uuid4().hex[:12]
+        now = time.time()
+        db.execute("INSERT INTO chats(id,team_id,type,title,home_device,created_by,"
+                   "created,last_ts,last_text) VALUES(?,?,?,?,?,?,?,0,'')",
+                   (cid, row[0], "dm", None, None, uid, now))
+        db.execute("INSERT INTO chat_members(chat_id,mem_id,role,joined) VALUES(?,?,?,?)",
+                   (cid, me, "member", now))
+        db.execute("INSERT INTO chat_members(chat_id,mem_id,role,joined) VALUES(?,?,?,?)",
+                   (cid, mem, "member", now))
+        db.commit()
+    body = {"x": text}
+    now = time.time()
+    seq = _chat_next_seq(db, cid)
+    db.execute("INSERT INTO chat_msgs(chat_id,seq,sender,t,body,ts) VALUES(?,?,?,?,?,?)",
+               (cid, seq, mem, "text", json.dumps(body, ensure_ascii=False), now))
+    preview = str(body.get("x") or "[text]")[:60]
+    db.execute("UPDATE chats SET last_text=?, last_ts=? WHERE id=?", (preview, now, cid))
+    _chat_trim(db, cid)
+    db.commit()
+    await _chat_push(request.app, db, cid, {
+        "t": "chat_msg", "chat": cid, "seq": seq, "sender": mem,
+        "mt": "text", "body": body, "ts": now})
+    return web.json_response({"ok": True, "chat_id": cid})
+
+
+async def h_record_source_list(request):
+    """GET /api/record_source_list —— 本设备/名下来源清单（secret 永不出列）。
+    纯读口：readonly=True 对齐只读口径（冻结机可读，同 h_chat_msgs_dev / h_plan 口径）。"""
+    db = _db(request.app)
+    dev, owner, err = _dev_gate(db, request, readonly=True)
+    if err:
+        return err
+    rows = db.execute("SELECT source_id,name,kind,owner_uid,delivery,perms,enabled,"
+                      "created FROM record_sources WHERE owner_uid=? OR dev=? "
+                      "ORDER BY created", (owner, dev)).fetchall()
+    return web.json_response({"ok": True, "sources": [
+        {"source_id": r[0], "name": r[1], "kind": r[2], "owner_uid": r[3],
+         "delivery": r[4], "perms": r[5], "enabled": r[6], "created": r[7]}
+        for r in rows]})
+
+
+# ---------- P1.5 任务卡台账（Lane A Task 4）：八态状态机 + 验收独立 + 只读出口 ----------
+# 设计：docs/superpowers/specs/2026-12-10-agentboss-record-model-design.md §14.6——
+# 状态机补全为 派/领/复述确认/进行中/完/打回/验收通过/验收打回；验收独立=台账拒收
+# 执行者自己验收的签名（书记 agent 判断之外的硬保险）；重复「领」直接拒绝（防双执行）。
+# 流转表驱动：action = 目标状态名，非法=400 带理由，被拒的 move 不落事件不改状态。
+#
+#   assigned(派) → claimed(领) → confirmed(复述确认) → doing(进行中) → done(完)
+#   done → returned(打回/交回待验) → accepted(验收通过) / accept_returned(验收打回)
+#   returned / accept_returned → doing（复工）→ done
+#
+# returned→accepted 是 brief 钉的合法链（打回后直接验收通过）；done→accepted 也合法
+# （不经过打回直接验收）。accepted 是终态。
+
+_CARD_FLOW = {
+    "assigned": ("claimed",),
+    "claimed": ("confirmed",),
+    "confirmed": ("doing",),
+    "doing": ("done", "returned"),
+    "done": ("returned", "accepted", "accept_returned"),
+    "returned": ("doing", "accepted", "accept_returned"),
+    "accept_returned": ("doing", "done"),
+    "accepted": (),
+}
+_CARD_ACCEPT_ACTIONS = ("accepted", "accept_returned")   # 验收动作：actor 不得是 assignee
+_CARD_TITLE_MAX = 200
+_CARD_DETAIL_MAX = 2000
+_CARD_ACTOR_MAX = 80
+_SQLITE_INT_MAX = 2 ** 63 - 1      # 游标/卡号夹取上限：超了 sqlite 绑定直接 OverflowError→500
+
+
+def _card_teams(db, owner, team_id=""):
+    """设备 owner 可见/可动的团队集合：给了 team_id 必须是本人所在团队（不是→None，
+    调用方 403）；没给=本人所在全部团队；一个都没有→None（没队可看，403）。
+    卡的读写一律按团队隔离——别的团队的卡既看不到也动不了。"""
+    if team_id:
+        if not db.execute("SELECT 1 FROM team_members WHERE team_id=? AND uid=?",
+                          (team_id, owner)).fetchone():
+            return None
+        return (team_id,)
+    rows = tuple(r[0] for r in db.execute(
+        "SELECT team_id FROM team_members WHERE uid=? ORDER BY team_id",
+        (owner,)).fetchall())
+    return rows or None
+
+
+def _card_redline_reject(*texts):
+    """台账红线（denylist 同采集面）：标题/执行人/流转人(actor)/备注含密钥文件路径
+    成分 → 拒绝。密钥/凭据文件永不进台账；命中必留日志（拒绝是可见的，不是静默丢）。"""
+    if _record_redline_hit(*texts):
+        print("[relay] 任务卡红线拦截 %s" % (" | ".join(str(t)[:40] for t in texts if t)),
+              flush=True)
+        return _json_err("红线拦截：标题/执行人/流转人/备注含密钥文件路径成分（token/.env/"
+                         "secrets.xcconfig/*.db/*.sqlite），密钥文件永不进台账")
+    return None
+
+
+async def h_task_card_new(request):
+    """POST /api/task_card_new {team_id|chat_id,title,assignee} —— 派卡（设备自证）。
+    建卡=状态 assigned + 一条 action=assigned 的事件（同事务）。created_by 取设备
+    所属账号 u:<uid>（可问责到人）；须是团队的成员，否则 403。
+    P1.5-L3 聊天派卡：书记只认得 chat_id——team_id 缺省时从 chats 行解析该聊天
+    的团队（owner 仍须是该团队成员，闸在 _card_teams 不变；状态机语义不动）。"""
+    db = _db(request.app)
+    dev, owner, err = _dev_gate(db, request)
+    if err:
+        return err
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    team = str(data.get("team_id") or "").strip()
+    chat_id = str(data.get("chat_id") or "").strip()
+    if not team and chat_id:
+        crow = db.execute("SELECT team_id FROM chats WHERE id=?", (chat_id,)).fetchone()
+        if not crow or not crow[0]:
+            return _json_err("chat 不存在或缺团队", 404)
+        team = str(crow[0])
+    title = str(data.get("title") or "").strip()
+    assignee = str(data.get("assignee") or "").strip()
+    if not team or not title or not assignee:
+        return _json_err("缺 team_id/title/assignee")
+    if len(title) > _CARD_TITLE_MAX or len(assignee) > _CARD_ACTOR_MAX:
+        return _json_err("title/assignee 过长（上限 %d/%d，不截断）"
+                         % (_CARD_TITLE_MAX, _CARD_ACTOR_MAX))
+    err = _card_redline_reject(title, assignee)
+    if err:
+        return err
+    if not _card_teams(db, owner, team):
+        return _json_err("你不在这个团队", 403)
+    now = time.time()
+    me = "u:%d" % owner
+    try:
+        cur = db.execute(
+            "INSERT INTO task_cards(team_id,title,status,assignee,acceptor,created_by,"
+            "created,updated) VALUES(?,?,'assigned',?,'',?,?,?)",
+            (team, title, assignee, me, now, now))
+        cid = cur.lastrowid
+        # 聊天派卡：出处记进建卡事件 detail（审计能回到是哪个群派的；卡号不猜，
+        # 台账 id 是唯一键，聊天里的「卡 N 状态」尾行由书记按回包回填）。
+        db.execute("INSERT INTO task_card_events(card_id,actor,action,detail,ts) "
+                   "VALUES(?,?,?,?,?)",
+                   (cid, me, "assigned", ("chat:%s" % chat_id[:80]) if chat_id else "",
+                    now))
+        db.commit()
+    except Exception as e:                      # 落库失败不留半张卡
+        db.rollback()
+        print("[relay] 任务卡建卡失败 team=%s: %r" % (team[:40], e), flush=True)
+        return _json_err("台账写入失败", 500)
+    return web.json_response({"ok": True, "card_id": cid})
+
+
+async def h_task_card_move(request):
+    """POST /api/task_card_move {card_id,action,actor,detail?} —— 流转一张卡
+    （设备自证；设备 owner 须是卡所在团队成员）。action=目标状态名，合法流转见
+    _CARD_FLOW。硬规则：重复领拒绝；accepted/accept_returned 的 actor 不得是
+    assignee（验收独立）。每次成功流转=append 事件 + 更新 status/updated 同事务。"""
+    db = _db(request.app)
+    dev, owner, err = _dev_gate(db, request)
+    if err:
+        return err
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    try:
+        card_id = min(int(data.get("card_id")), _SQLITE_INT_MAX)   # 超大值夹取：绑定不溢出
+    except (TypeError, ValueError):
+        return _json_err("缺 card_id（卡号）")
+    actor = str(data.get("actor") or "").strip()
+    action = str(data.get("action") or "").strip()
+    detail = data.get("detail")
+    if detail is None:
+        detail = ""
+    if not isinstance(detail, str):
+        return _json_err("detail 必须是字符串")
+    if not actor:
+        return _json_err("缺 actor（谁在动这张卡）")
+    if len(actor) > _CARD_ACTOR_MAX or len(detail) > _CARD_DETAIL_MAX:
+        return _json_err("actor/detail 过长（上限 %d/%d，不截断）"
+                         % (_CARD_ACTOR_MAX, _CARD_DETAIL_MAX))
+    if action not in _CARD_FLOW:
+        return _json_err("未知动作 %s（合法：%s）" % (action[:40], "/".join(_CARD_FLOW)))
+    err = _card_redline_reject(actor, detail)
+    if err:
+        return err
+    row = db.execute("SELECT team_id,status,assignee,acceptor FROM task_cards "
+                     "WHERE id=?", (card_id,)).fetchone()
+    if not row:
+        return _json_err("卡不存在", 404)
+    if not _card_teams(db, owner, row[0]):
+        return _json_err("无权操作该卡", 403)
+    cur_status, assignee, acceptor = row[1], row[2], row[3]
+    # 硬规则 1：验收独立——执行者自己验收一律拒（先于流转合法性，理由确定）
+    if action in _CARD_ACCEPT_ACTIONS and actor == assignee:
+        return _json_err("验收独立：执行者 %s 不能自己验收" % assignee)
+    # 硬规则 2：重复领拒绝（卡已不是 assigned 还来领 = 双执行风险）
+    if action == "claimed" and cur_status != "assigned":
+        return _json_err("重复领取：卡 #%d 已是 %s，只有 assigned 可领" % (card_id, cur_status))
+    if action not in _CARD_FLOW[cur_status]:
+        if not _CARD_FLOW[cur_status]:
+            return _json_err("非法流转 %s→%s：%s 是终态，无后续动作"
+                             % (cur_status, action, cur_status))
+        return _json_err("非法流转 %s→%s：%s 只能到 %s"
+                         % (cur_status, action, cur_status, "/".join(_CARD_FLOW[cur_status])))
+    now = time.time()
+    if action in _CARD_ACCEPT_ACTIONS:
+        acceptor = actor
+    try:
+        db.execute("UPDATE task_cards SET status=?,acceptor=?,updated=? WHERE id=?",
+                   (action, acceptor, now, card_id))
+        db.execute("INSERT INTO task_card_events(card_id,actor,action,detail,ts) "
+                   "VALUES(?,?,?,?,?)", (card_id, actor, action, detail, now))
+        db.commit()
+    except Exception as e:                      # 事件与状态同事务：要么都落要么都不落
+        db.rollback()
+        print("[relay] 任务卡流转落库失败 card=%s action=%s: %r" % (card_id, action, e),
+              flush=True)
+        return _json_err("台账写入失败", 500)
+    return web.json_response({"ok": True, "card_id": card_id, "status": action})
+
+
+async def h_task_ledger(request):
+    """GET /api/task_ledger?since_id=<event_id>[&team_id=] —— 任务卡台账只读出口
+    （设备自证；Muse oversight/早报读它，本 lane 只交付数据面）。
+    {ok,cards,events}：cards=本队全部卡的当前快照（按 id 升序）；events=id>since_id
+    的增量事件（按 id 升序）。范围=设备 owner 所在团队（给了 team_id 就只看那队，
+    不是成员 403；一个队都没有 403）。冻结机可读。"""
+    db = _db(request.app)
+    dev, owner, err = _dev_gate(db, request, readonly=True)
+    if err:
+        return err
+    q = request.rel_url.query
+    try:
+        since = max(0, min(int(q.get("since_id") or 0), _SQLITE_INT_MAX))
+    except (TypeError, ValueError):
+        since = 0                                  # 坏游标归零（不 500、不漏读）
+    teams = _card_teams(db, owner, str(q.get("team_id") or "").strip())
+    if not teams:
+        return _json_err("无权访问台账", 403)
+    marks = ",".join("?" * len(teams))
+    cards = db.execute(
+        "SELECT id,team_id,title,status,assignee,acceptor,created_by,created,updated "
+        "FROM task_cards WHERE team_id IN (%s) ORDER BY id" % marks, teams).fetchall()
+    events = db.execute(
+        "SELECT e.id,e.card_id,e.actor,e.action,e.detail,e.ts FROM task_card_events e "
+        "JOIN task_cards c ON c.id=e.card_id WHERE c.team_id IN (%s) AND e.id>? "
+        "ORDER BY e.id" % marks, teams + (since,)).fetchall()
+    return web.json_response({
+        "ok": True,
+        "cards": [{"id": r[0], "team_id": r[1], "title": r[2], "status": r[3],
+                   "assignee": r[4], "acceptor": r[5], "created_by": r[6],
+                   "created": r[7], "updated": r[8]} for r in cards],
+        "events": [{"id": r[0], "card_id": r[1], "actor": r[2], "action": r[3],
+                    "detail": r[4], "ts": r[5]} for r in events]})
+
+
+# ---------- 群管理（加人/移人/自行退群）----------
+# P1 桌面拉取制：add/del 不推帧（推通知属计划 C/D 的体验层）。
+
+def _chat_member_role(db, chat_id, mem_id):
+    """成员在会话里的 role（owner/admin/member），非成员 None。"""
+    r = db.execute("SELECT role FROM chat_members WHERE chat_id=? AND mem_id=?",
+                   (chat_id, mem_id)).fetchone()
+    return r[0] if r else None
+
+
+async def r_chat_member_add(request):
+    """群加人：请求者须是该群 owner/admin（群内 role，不是团队 role）；dm
+    不支持；硅基成员过与 chat_new 相同的团队登记闸（ext: 免检）。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    cid = str(data.get("chat") or "").strip()
+    row = db.execute("SELECT type, team_id FROM chats WHERE id=?",
+                     (cid,)).fetchone() if cid else None
+    if not row:
+        return _json_err("会话不存在", 404)
+    typ, team = row
+    if typ == "dm":
+        return _json_err("单聊不支持")
+    if _chat_member_role(db, cid, "u:%d" % uid) not in ("owner", "admin"):
+        return _json_err("无权操作", 403)
+    member = str(data.get("member") or "").strip()
+    if not member:
+        return _json_err("缺少成员")
+    if member.startswith("u:"):
+        # 与 r_chat_new 同口径：只收规范形 u:<int 的十进制>。
+        rest = member[2:]
+        try:
+            if str(int(rest)) != rest:
+                return _json_err("成员格式不正确", 400)
+        except ValueError:
+            return _json_err("成员格式不正确", 400)
+    if member.startswith("si:"):
+        parts = member.split(":", 2)
+        if len(parts) != 3 or not db.execute(
+                "SELECT 1 FROM team_silicon WHERE team_id=? AND device_id=? AND agent_id=?",
+                (team, parts[1], parts[2])).fetchone():
+            return _json_err("硅基成员不在这个团队", 403)
+    if not _chat_is_member(db, cid, member):
+        db.execute("INSERT INTO chat_members(chat_id,mem_id,role,joined) "
+                   "VALUES(?,?,'member',?)", (cid, member, time.time()))
+        db.commit()
+    return web.json_response({"ok": True})
+
+
+async def r_chat_member_del(request):
+    """群移人：请求者须是该群 owner/admin；群主不能被移出（退群走 leave）；
+    顺带清被移出者的已读指针。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    cid = str(data.get("chat") or "").strip()
+    row = db.execute("SELECT type FROM chats WHERE id=?",
+                     (cid,)).fetchone() if cid else None
+    if not row:
+        return _json_err("会话不存在", 404)
+    if row[0] == "dm":
+        return _json_err("单聊不支持")
+    if _chat_member_role(db, cid, "u:%d" % uid) not in ("owner", "admin"):
+        return _json_err("无权操作", 403)
+    member = str(data.get("member") or "").strip()
+    if not member:
+        return _json_err("缺少成员")
+    if _chat_member_role(db, cid, member) == "owner":
+        return _json_err("不能移出群主")
+    db.execute("DELETE FROM chat_members WHERE chat_id=? AND mem_id=?", (cid, member))
+    db.execute("DELETE FROM chat_reads WHERE chat_id=? AND mem_id=?", (cid, member))
+    db.commit()
+    return web.json_response({"ok": True})
+
+
+async def r_chat_leave(request):
+    """自行退群：任何成员退自己，删自己的成员行与已读指针。单聊不支持退群
+    （避免把 dm 拆成残聊）；群主退群时把 owner 转给最早加入的剩余人类成员；
+    退到没有人类成员（或空群）时连 chats 行及消息一起删。
+    非成员退群幂等 ok。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    cid = str(data.get("chat") or "").strip()
+    row = db.execute("SELECT type FROM chats WHERE id=?",
+                     (cid,)).fetchone() if cid else None
+    if not row:
+        return _json_err("会话不存在", 404)
+    if row[0] == "dm":
+        return _json_err("单聊不支持退群", 400)
+    me = "u:%d" % uid
+    role = _chat_member_role(db, cid, me)
+    if role is None:
+        return web.json_response({"ok": True})   # 非成员退群幂等
+    db.execute("DELETE FROM chat_members WHERE chat_id=? AND mem_id=?", (cid, me))
+    db.execute("DELETE FROM chat_reads WHERE chat_id=? AND mem_id=?", (cid, me))
+    if role == "owner":
+        # owner 只转给人类成员（硅基/外部成员不接管会话）
+        nxt = db.execute("SELECT mem_id FROM chat_members WHERE chat_id=? "
+                         "AND mem_id LIKE 'u:%' ORDER BY joined, rowid LIMIT 1",
+                         (cid,)).fetchone()
+        if nxt:
+            db.execute("UPDATE chat_members SET role='owner' "
+                       "WHERE chat_id=? AND mem_id=?", (cid, nxt[0]))
+    if not db.execute("SELECT 1 FROM chat_members WHERE chat_id=? AND mem_id LIKE 'u:%' "
+                      "LIMIT 1", (cid,)).fetchone():
+        # 没有人类成员的会话（含空群）：整条清掉，消息/成员/已读一并删除
+        db.execute("DELETE FROM chats WHERE id=?", (cid,))
+        db.execute("DELETE FROM chat_msgs WHERE chat_id=?", (cid,))
+        db.execute("DELETE FROM chat_members WHERE chat_id=?", (cid,))
+        db.execute("DELETE FROM chat_reads WHERE chat_id=?", (cid,))
+    db.commit()
+    return web.json_response({"ok": True})
+
+
+# ---------- 好友（申请-通过，微信式）----------
+# 边表复用 contacts：pending 只在我→对方方向；通过时补写反向 accepted，
+# 因此 _is_friend 双向任一 accepted 即可。推帧给对方的在线设备（拉取面在
+# 客户端，推帧只做「有动静」提示）。
+
+async def _friend_push(app, db, uid, frame):
+    for dev in _uid_devices(db, uid):
+        await _tk_push(app, dev, frame)
+
+
+async def r_friend_req(request):
+    """好友申请：目标须存在且非自己；已 accepted/pending 幂等 ok（不重复推）；
+    否则落 pending 边（可带 ≤200 字验证消息）并给对方在线设备推 friend_req。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    try:
+        target = int(data.get("uid"))
+    except (TypeError, ValueError):
+        return _json_err("用户不存在")
+    if target == uid:
+        return _json_err("不能加自己")
+    if not db.execute("SELECT 1 FROM users WHERE id=?", (target,)).fetchone():
+        return _json_err("用户不存在")
+    if _contact_status(db, uid, target) in ("accepted", "pending"):
+        return web.json_response({"ok": True})
+    msg = str(data.get("msg") or "").strip()[:200]
+    db.execute("INSERT INTO contacts(owner_kind,owner_id,target_kind,target_id,"
+               "status,created,msg) VALUES('u',?,'u',?,?,?,?)",
+               (str(uid), str(target), "pending", time.time(), msg))
+    db.commit()
+    frame = {"t": "friend_req", "uid": uid}
+    if msg:
+        frame["msg"] = msg
+    await _friend_push(request.app, db, target, frame)
+    return web.json_response({"ok": True})
+
+
+async def r_friend_ok(request):
+    """通过好友申请：找我方向的 pending 置 accepted 并补反向 accepted；
+    没有待处理申请 → 400。给申请方在线设备推 friend_ok(uid=我)。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    try:
+        owner = int(data.get("uid"))
+    except (TypeError, ValueError):
+        return _json_err("无待处理的申请")
+    if not db.execute("SELECT 1 FROM contacts WHERE owner_kind='u' AND owner_id=? "
+                      "AND target_kind='u' AND target_id=? AND status='pending'",
+                      (str(owner), str(uid))).fetchone():
+        return _json_err("无待处理的申请")
+    db.execute("UPDATE contacts SET status='accepted' WHERE owner_kind='u' "
+               "AND owner_id=? AND target_kind='u' AND target_id=? AND status='pending'",
+               (str(owner), str(uid)))
+    db.execute("INSERT INTO contacts(owner_kind,owner_id,target_kind,target_id,"
+               "status,created) VALUES('u',?,'u',?,?,?) "
+               "ON CONFLICT(owner_kind,owner_id,target_kind,target_id) "
+               "DO UPDATE SET status='accepted'",
+               (str(uid), str(owner), "accepted", time.time()))
+    db.commit()
+    await _friend_push(request.app, db, owner, {"t": "friend_ok", "uid": uid})
+    return web.json_response({"ok": True})
+
+
+async def r_friends(request):
+    """我的好友（我方向 accepted 的对方 uid）+ 待我处理的申请（target=我、
+    status=pending 的申请人 {uid,msg}），两个列表都升序。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    friends = []
+    for (tid,) in db.execute(
+            "SELECT target_id FROM contacts WHERE owner_kind='u' AND owner_id=? "
+            "AND target_kind='u' AND status='accepted' "
+            "ORDER BY created, target_id", (str(uid),)).fetchall():
+        try:
+            friends.append(int(tid))
+        except (TypeError, ValueError):
+            pass
+    pending = []
+    for oid, msg in db.execute(
+            "SELECT owner_id, msg FROM contacts WHERE owner_kind='u' AND target_kind='u' "
+            "AND target_id=? AND status='pending' "
+            "ORDER BY created, owner_id", (str(uid),)).fetchall():
+        try:
+            pending.append({"uid": int(oid), "msg": str(msg or "")})
+        except (TypeError, ValueError):
+            pass
+    return web.json_response({"ok": True, "friends": friends, "pending": pending})
+
+
 async def r_dev_del(request):
     """自助删除自己的开发机：relay 侧记录全清；设备在线则下发 bye 让开发机
     同步清除本机 config.json 里的 relay 注册（不再重连）。"""
@@ -14255,6 +16704,15 @@ async def w_link(request):
     db.execute("UPDATE devices SET last_seen=? WHERE id=?", (time.time(), dev))
     db.commit()
     print("[relay] host linked dev=%s ip=%s" % (dev, request.remote), flush=True)
+    try:
+        _auto_enroll_node(db, dev)   # 连接即接入：自动挂进账号全部团队（幂等）
+    except Exception as e:
+        # 登记失败不影响本次链路建立，但要留痕方便排查
+        print("[relay] 自动接入失败 dev=%s: %s" % (dev, e), flush=True)
+    try:   # 召唤挂起补投（计划 D）：离线期间 @ 本机硅基人的消息在这里送达
+        await _chat_pending_replay(request.app, db, dev)
+    except Exception as e:
+        print("[relay] 挂起补投失败 dev=%s: %s" % (dev, e), flush=True)
     await _push_presence(request.app, dev)   # 连上先报一次当前在线客户端数
     # 把今天的已用/上限先给 host：断链期间 host 靠这份缓存自己挡直连/P2P 额度。
     await _send_use_ack(ws, db, uid, dev=dev)
@@ -14734,6 +17192,11 @@ def _apk_end_meta(d, up):
     return meta0
 
 
+# 合并线（2026-11-27 拍板 dbee8f4）：boss 壳占 agentboss 槽时帧里带的包名
+# （覆盖安装续 lineage，建壳用的包名不换）
+_MERGED_SLOT_PKG = {branding.PRODUCT_AGENTBOSS: "com.codeboss.terminal"}
+
+
 def _apk_store(app, dev, blob, meta0):
     """host 推上来的客户端 APK 落盘：槽优先按包尾帧声明的产品线（单 host 双产物，
     一台开发机喂两条线的槽）；尾帧没带/带得不合法（老 host）回落设备产品线
@@ -14748,9 +17211,13 @@ def _apk_store(app, dev, blob, meta0):
     # 自证：host 说这条帧是哪个产品的包，得和包里真包名对得上。2026-11-18
     # codeboss 槽被推进 agentboss 的包，全体工头用户下到的是老板 App——帧里
     # product 全凭 host 自觉，错一次就是一整天。老 host 不带 pkg/sha，放行。
+    # 合并线例外（2026-11-27 拍板 dbee8f4）：boss 壳占 agentboss 槽，包名续用
+    # com.codeboss.terminal（覆盖安装续 lineage）→ agentboss 槽要认它。合并后
+    # 两个线包同名，槽里装的是谁只能信帧里的 product 声明（host 落盘目录即真相）。
     binp, metap = _apk_slot(product)
     pkg = str((meta0 or {}).get("pkg") or "")
-    if pkg and pkg != "com.%s.terminal" % product:
+    ok_pkgs = {"com.%s.terminal" % product, _MERGED_SLOT_PKG.get(product, "")}
+    if pkg and pkg not in ok_pkgs:
         print("[relay] apk rejected product=%s pkg=%s dev=%s" % (product, pkg, dev), flush=True)
         raise ValueError("pkg=%s 不属于 %s 槽" % (pkg, product))
     sha = str((meta0 or {}).get("sha256") or "").lower()
@@ -15710,17 +18177,18 @@ async def h_mac_dmg(request):
 
 async def r_admin_macdmg(request):
     """上架/替换 Mac DMG（Bearer RELAY_ADMIN_TOKEN；ver 走 query）。
-    校验 UDIF 尾魔数（koly）才落盘；上限 64MiB（DMG 里带了两套架构的 Python 运行时）。"""
+    校验 UDIF 尾魔数（koly）才落盘；上限 256MiB（DMG 带双架构 Python + node/CLI，
+    2026-12-11 内置 node 后 121MB，原 64MiB 上架必炸）。"""
     if not await _adm_auth(request):
         return web.json_response({"ok": False, "error": "无权上架"}, status=401)
     ver = (request.query.get("ver") or "").strip()
     if not ver or len(ver) > 40 or not all(c.isalnum() or c in "._-" for c in ver):
         return web.json_response({"ok": False, "error": "ver 缺失或不合法（?ver=x.y.z）"}, status=400)
     # app 级 client_max_size 是 32MiB（别的地方不需要收大文件），这条路由单独放宽
-    request._client_max_size = 64 * 1024 * 1024
+    request._client_max_size = 256 * 1024 * 1024
     data = await request.read()
-    if len(data) < 1024 or len(data) > 64 * 1024 * 1024:
-        return web.json_response({"ok": False, "error": "DMG 大小不合规（1KB~64MiB）"}, status=400)
+    if len(data) < 1024 or len(data) > 256 * 1024 * 1024:
+        return web.json_response({"ok": False, "error": "DMG 大小不合规（1KB~256MiB）"}, status=400)
     traffic_add("ops", len(data), 0, 1)
     if data[-512:-508] != b"koly":
         return web.json_response({"ok": False, "error": "不是 UDIF（dmg）镜像"}, status=400)
@@ -15983,7 +18451,7 @@ async def h_apk_ver(request):
     免认证（坚果老 WebView 读不到 httponly cookie 也能查）、不依赖在线开发机。
     没存过透传在线 host（老路径，host 侧自注入 token）。
     灰度：同 host 包，?dev= / cb_cid / 所属账号决定它该拿哪个 code。
-    产品线：?product=（清洗后缺省 codeboss），codeboss 老壳无参零感知。"""
+    产品线：?product=（清洗后缺省线，2026-12-09 起 agentboss），显式声明仍尊重。"""
     ans = _apk_ver_answer(request.app, request,
                           branding.valid_product(request.query.get("product")))
     if ans:
@@ -17718,6 +20186,240 @@ def _asr_run(raw, ext, prompt=None):
     return text, err, dur
 
 
+# ---------- 通话模式的实时转写（qwen3-asr-flash-realtime，OpenAI realtime 协议）----------
+# 页面把 16k 单声道 PCM 分块 POST /api/ptt_live?cid=&fin=；中继对每句话维持一条
+# DashScope 实时 WS（wss /api-ws/v1/realtime，Bearer key + OpenAI-Beta: realtime=v1），
+# 边喂边回半句（每块回包都带 partial），fin=1 收口当场出最终文本。
+# 计账口径同批量 /api/ptt：识别成功才按秒计（32000 B/s = 16k×2B），额度墙先拦；
+# 差别：不做 LLM 整句纠错（多等 1-2 秒会把「实时」拖死），词表纠错保留；
+# 回声/播报过滤归页面（autoLooksLikeEcho），这里照收。
+LIVE_MODEL = os.environ.get("RELAY_ASR_LIVE_MODEL", "qwen3-asr-flash-realtime")
+LIVE_WS = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=" + LIVE_MODEL
+LIVE_MAX_SESS = 8          # 全局并发会话上限（一部手机同时只开一条）
+LIVE_IDLE_SECS = 90        # 没音频喂的会话挂多久就清
+LIVE_FIN_WAIT = 8.0        # fin 后等 .completed 的最长时间
+_LIVE = {}                 # "dev:cid" -> _LiveSess
+
+
+class _LiveSess:
+    __slots__ = ("cs", "ws", "t_last", "sec", "partial", "text", "err")
+
+    def __init__(self, cs, ws):
+        self.cs = cs
+        self.ws = ws
+        self.t_last = time.time()
+        self.sec = 0.0        # 喂进去的音频秒数
+        self.partial = ""     # 最近半句（text+stash）
+        self.text = ""        # 收口后的最终文本
+        self.err = ""
+
+
+def _live_update(db, uid, dev, proj):
+    """session.update：pcm16k、中文、不用服务端 VAD（收口归页面的 fin=1），
+    corpus 带项目词表（和批量那条路喂 prompt 的是同一份料）。"""
+    return {
+        "event_id": "se-%d" % (time.time() * 1000),
+        "type": "session.update",
+        "session": {
+            "modalities": ["text"],
+            "input_audio_format": "pcm",
+            "sample_rate": 16000,
+            "input_audio_transcription": {
+                "language": "zh",
+                "corpus": {"text": (_asr_prompt_for(db, uid, dev, proj) or "")[:400]},
+            },
+            "turn_detection": None,
+        },
+    }
+
+
+async def _live_pump(sess):
+    """持续读 DashScope 的事件，把半句/最终/错误摆到 sess 上（POST 回包只管读）。"""
+    try:
+        async for msg in sess.ws:
+            if msg.type != WSMsgType.TEXT:
+                if msg.type in (WSMsgType.CLOSED, WSMsgType.CLOSING, WSMsgType.ERROR):
+                    break
+                continue
+            try:
+                d = json.loads(msg.data)
+            except Exception:
+                continue
+            t = d.get("type") or ""
+            if t == "conversation.item.input_audio_transcription.text":
+                sess.partial = (d.get("text") or "") + (d.get("stash") or "")
+            elif t == "conversation.item.input_audio_transcription.completed":
+                sess.text = d.get("transcript") or sess.text
+            elif t == "conversation.item.input_audio_transcription.failed":
+                sess.err = json.dumps(d.get("error") or d, ensure_ascii=False)[:200]
+            elif t == "error":
+                e = d.get("error") or {}
+                sess.err = str(e.get("message") if isinstance(e, dict) else e)[:200]
+    except Exception as e:
+        if not sess.err:
+            sess.err = "ws: %s" % str(e)[:120]
+
+
+async def _live_open(db, uid, dev, proj):
+    """开一条 DashScope 实时会话（ClientSession 要陪着 WS 活着，一起关）。"""
+    import aiohttp
+    cs = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=10))
+    try:
+        ws = await cs.ws_connect(LIVE_WS, headers={
+            "Authorization": "Bearer " + ASR_KEY, "OpenAI-Beta": "realtime=v1"})
+    except Exception:
+        await cs.close()
+        raise
+    sess = _LiveSess(cs, ws)
+    await ws.send_json(_live_update(db, uid, dev, proj))
+    asyncio.create_task(_live_pump(sess))
+    return sess
+
+
+async def _live_close(sess):
+    try:
+        await sess.ws.close()
+    except Exception:
+        pass
+    try:
+        await sess.cs.close()
+    except Exception:
+        pass
+
+
+def _live_prune():
+    now = time.time()
+    for k, s in list(_LIVE.items()):
+        if s.ws.closed or now - s.t_last > LIVE_IDLE_SECS:
+            _LIVE.pop(k, None)
+            asyncio.ensure_future(_live_close(s))
+
+
+async def _live_finish(sess, wait):
+    """fin：commit → 等最终文本 → 关会话。返回 (text, sec)；失败 text 为空、sess.err 有话。"""
+    try:
+        await sess.ws.send_json({"event_id": "fin-%d" % (time.time() * 1000),
+                                 "type": "input_audio_buffer.commit"})
+    except Exception as e:
+        if not sess.err:
+            sess.err = "commit: %s" % str(e)[:120]
+    t0 = time.time()
+    while not sess.text and not sess.err and time.time() - t0 < wait:
+        await asyncio.sleep(0.1)
+    text = sess.text or ""
+    await _live_close(sess)
+    return text, sess.sec
+
+
+def _live_wall(db, uid, dev):
+    """额度墙（文案与批量 h_asr 一字不差）。返回错误话术，""=放行。"""
+    _ad, _acapd, _am, _acapm = _asr_quota(db, dev)
+    _acta = _quota_cta(user_plan(db, uid), "用")
+    _atail = ("，明天恢复；" + _acta) if _acta else "，明天恢复"
+    if _acapd and _ad >= _acapd:
+        return "今天的语音额度已用完（%d/%d 秒）%s" % (_ad, _acapd, _atail)
+    if _acapm and _am >= _acapm:
+        return ("本月语音额度已用完（%d/%d 秒）" % (_am, _acapm)
+                + ("；" + _acta if _acta else ""))
+    return ""
+
+
+async def _live_bill(db, uid, subj, dev, proj, cid, request, dur, text):
+    """收口成功后的记账：口径同批量 /api/ptt（一次一格 + 语音秒数 + 取件暂存）。"""
+    use_take(db, subj)
+    _cm = _min_now()
+    use_client_touch(db, subj, _cm, _client_key(request), _client_kind(request),
+                     _client_label(request), request.headers.get("User-Agent") or "")
+    _ak, _an = act_label(request.path, request.method)
+    use_act(db, subj, _cm, "relay", dev=dev,
+            cid=(request.cookies.get("cb_cid") or "").strip(),
+            ua=request.headers.get("User-Agent") or "",
+            kind=_ak, act=_an, path=request.path)
+    db.commit()
+    if uid:
+        text = _asr_dedupe(_asr_fix_text(db, uid, dev, proj, text))
+    else:
+        text = _asr_dedupe(text)
+    used, cap, mused, mcap = _asr_quota(db, dev, dur)
+    print("[relay] live-asr dev=%s proj=%s %ds" % (dev[:8], proj or "-", int(dur)),
+          flush=True)
+    _ptt_hold_put(dev, cid, text)
+    _u = use_used(db, uid) if uid else 0
+    _c = use_cap_eff(db, uid) if uid else 0
+    return {"ok": True, "text": text, "live": True,
+            "ms": int(dur * 1000),
+            "quota": {"used": _u // 60, "cap": _c // 60, "used_s": _u, "cap_s": _c,
+                      "unit": meter_unit(db) if uid else 0,
+                      "credit": use_credit_of(db, uid) if uid else 0}}
+
+
+async def h_ptt_live(request):
+    """POST /api/ptt_live?cid=&fin= —— 通话模式实时转写。body=16k PCM 原始字节。"""
+    dev = _asr_dev(request)
+    if not dev:
+        return web.json_response({"ok": False, "error": "未登录或设备未选"}, status=401)
+    if not ASR_KEY:
+        return web.json_response({"ok": False, "error": "中继未配置语音服务（RELAY_DASHSCOPE_KEY）"},
+                                 status=503)
+    cid = (request.query.get("cid") or "").strip()
+    if not cid or len(cid) > 60:
+        return web.json_response({"ok": False, "error": "缺取件号 cid"}, status=400)
+    fin = request.query.get("fin") in ("1", "true")
+    raw = await request.read()
+    if len(raw) > 64 * 1024:      # 一块最多 ~2 秒音频，大了是客户端疯了
+        return web.json_response({"ok": False, "error": "分块太大"}, status=413)
+    db = _db(request.app)
+    row = db.execute("SELECT owner FROM devices WHERE id=?", (dev,)).fetchone()
+    uid = row[0] if row else None
+    subj = subject_of(db, uid, dev)
+    proj = (request.headers.get("X-CB-Proj") or request.query.get("p") or "").strip()
+    if not _proj_key_ok(proj):
+        proj = ""
+    _live_prune()
+    key = dev + ":" + cid
+    sess = _LIVE.get(key)
+    if sess is None and not raw:
+        return web.json_response({"ok": False, "error": "会话不存在"}, status=404)
+    if sess is None:
+        werr = _live_wall(db, uid, dev)
+        if werr:
+            print("[relay] live-asr over dev=%s uid=%s" % (dev, uid), flush=True)
+            return web.json_response({"ok": False, "upgrade": 1, "limit": "asr",
+                                      "error": werr}, status=429)
+        if sum(1 for s in _LIVE.values() if not s.ws.closed) >= LIVE_MAX_SESS:
+            return web.json_response({"ok": False, "error": "实时转写忙，稍后再试"}, status=503)
+        try:
+            sess = await _live_open(db, uid, dev, proj)
+        except Exception as e:
+            print("[relay] live-asr open failed: %s" % str(e)[:120], flush=True)
+            return web.json_response({"ok": False, "error": "实时转写连不上: %s" % str(e)[:80]},
+                                     status=502)
+        _LIVE[key] = sess
+    if raw:
+        sess.t_last = time.time()
+        sess.sec += len(raw) / 32000.0
+        try:
+            await sess.ws.send_json({"event_id": "ap-%d-%d" % (time.time() * 1000, len(raw)),
+                                     "type": "input_audio_buffer.append",
+                                     "audio": base64.b64encode(raw).decode()})
+        except Exception as e:
+            _LIVE.pop(key, None)
+            asyncio.ensure_future(_live_close(sess))
+            return web.json_response({"ok": False, "error": "实时会话断了: %s" % str(e)[:80]},
+                                     status=502)
+    if fin:
+        text, dur = await _live_finish(sess, LIVE_FIN_WAIT)
+        _LIVE.pop(key, None)
+        if not text:
+            print("[relay] live-asr dev=%s no text err=%s" % (dev[:8], sess.err[:60]),
+                  flush=True)
+            return web.json_response({"ok": False, "error": sess.err or "没听清，请再说一次"},
+                                     status=502)
+        d = await _live_bill(db, uid, subj, dev, proj, cid, request, dur, text)
+        return web.json_response(d)
+    return web.json_response({"ok": True, "live": True, "partial": sess.partial, "text": ""})
+
+
 async def h_asr(request):
     """POST /api/ptt —— 中继统一做语音转写（key 只在服务端，开发机不留）。"""
     dev = _asr_dev(request)
@@ -19067,6 +21769,34 @@ def main():
     app.router.add_post("/r/reset", r_reset)
     app.router.add_get("/r/logout", r_logout)
     app.router.add_get("/r/devices", r_devices)
+    app.router.add_get("/r/teams", r_teams)
+    app.router.add_get("/r/team_roster", r_team_roster)
+    app.router.add_post("/r/team_new", r_team_new)
+    app.router.add_post("/r/team_member_add", r_team_member_add)
+    app.router.add_post("/r/team_member_role", r_team_member_role)
+    app.router.add_post("/r/team_member_del", r_team_member_del)
+    app.router.add_post("/r/team_silicon_add", r_team_silicon_add)
+    app.router.add_post("/r/team_silicon_role", r_team_silicon_role)
+    app.router.add_post("/r/team_silicon_del", r_team_silicon_del)
+    app.router.add_post("/r/team_node_del", r_team_node_del)
+    # IM 聊天层（计划A）：聊天/消息/已读只读走 GET，写操作与好友流走 POST
+    app.router.add_get("/r/chats", r_chats)
+    app.router.add_post("/r/chat_new", r_chat_new)
+    app.router.add_get("/r/chat_msgs", r_chat_msgs)
+    app.router.add_post("/r/chat_send", r_chat_send)
+    app.router.add_post("/r/record_push", r_record_push)   # P1.5 手动导入（人 cookie 会话，Lane A）
+    app.router.add_get("/r/timeline", r_timeline)   # P1.5-L0 时间线读口（cookie / 设备头同源）
+    app.router.add_get("/r/timeline/{id}", r_timeline_one)   # P1.5-L8 单读口（详情全文+全字段）
+    app.router.add_post("/r/briefing", r_briefing)  # P1.5-L4 早报送达口（dev 鉴权，host 每日一条）
+    app.router.add_post("/r/chat_read", r_chat_read)
+    app.router.add_post("/r/chat_ack", r_chat_ack)      # B2 递交回执（2026-12-13 ACK 拍板）
+    app.router.add_post("/r/chat_state", r_chat_state)  # B3 处理中态（2026-12-13 ACK 拍板）
+    app.router.add_post("/r/chat_member_add", r_chat_member_add)
+    app.router.add_post("/r/chat_member_del", r_chat_member_del)
+    app.router.add_post("/r/chat_leave", r_chat_leave)
+    app.router.add_post("/r/friend_req", r_friend_req)
+    app.router.add_post("/r/friend_ok", r_friend_ok)
+    app.router.add_get("/r/friends", r_friends)
     app.router.add_post("/r/pair", r_pair)
     app.router.add_post("/r/dev_del", r_dev_del)
     app.router.add_post("/r/dev_rename", r_dev_rename)
@@ -19189,9 +21919,25 @@ def main():
     app.router.add_get("/ios.plist", h_ios_plist)        # itms-services 安装清单
     app.router.add_get("/codeboss.ipa", h_ios_pkg)       # iOS 安装包直链
     app.router.add_post("/api/ptt", h_asr)   # 必须排在隧道 catch-all 之前
+    app.router.add_post("/api/ptt_live", h_ptt_live)   # 通话模式实时转写（同上）
     app.router.add_get("/api/ptt_pick", h_ptt_pick)   # 重载后取回没接住的那句转写
     app.router.add_post("/api/ptt_fix", h_ptt_fix)   # 项目词表学习（同上）
-    app.router.add_post("/api/ptt_proj", h_ptt_proj)   # 项目摘要/术语种子（同上）
+    app.router.add_post("/api/ptt_proj", h_ptt_proj)
+    app.router.add_post("/api/node_agents", h_node_agents)   # 项目摘要/术语种子（同上）
+    app.router.add_post("/api/chat_send_dev", h_chat_send_dev)   # 硅基人自证发消息（计划 D）
+    app.router.add_get("/api/chat_msgs_dev", h_chat_msgs_dev)   # P1.5 home 账本补齐拉取（Lane A Task 2）
+    app.router.add_post("/api/chat_pending_claim", h_chat_pending_claim)   # P1.5 收件箱：认领挂起消息（Lane A Task 5）
+    app.router.add_get("/api/chat_pending_list", h_chat_pending_list)     # 挂起/已领清单（送达≠领取）
+    app.router.add_post("/api/record_push", h_record_push)   # P1.5 采集投递：统一信封（Lane A Task 1）
+    app.router.add_post("/api/record_source_add", h_record_source_add)   # 来源注册（幂等，secret 不回显）
+    app.router.add_get("/api/record_source_list", h_record_source_list)  # 来源清单（不含 secret）
+    app.router.add_post("/api/task_card_new", h_task_card_new)   # P1.5 任务卡台账：派卡（Lane A Task 4）
+    app.router.add_post("/api/task_card_move", h_task_card_move)  # 八态流转（验收独立/重复领拒绝）
+    app.router.add_get("/api/task_ledger", h_task_ledger)        # 只读出口：{cards,events} 增量
+    app.router.add_post("/api/sync_put", h_sync_put)     # P2 车道一：记录副本投递（host 间同步经中继）
+    app.router.add_get("/api/sync_since", h_sync_since)  # P2 车道一：按 (kind, after) 增量拉取
+    app.router.add_post("/api/sync_ack", h_sync_ack)     # P2 车道一：消费水位上报（游标不许跳条）
+    app.router.add_post("/api/chat_sys_note", h_chat_sys_note)   # P1.5-L3 书记 sys 行（派活入账失败可见）
     app.router.add_post("/api/llm", h_llm)   # 同上
     app.router.add_post("/api/pet/turn", h_pet_turn)          # 桌宠连不上 host 的兜底
     app.router.add_get("/api/pet/audio/{name}", h_pet_audio)  # 兜底回复的语音
