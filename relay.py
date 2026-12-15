@@ -22160,9 +22160,9 @@ def _host_error(code, d, fallback):
                              status=status)
 
 
-_VT_PAGE_VER = "vt-ver: 2026-12-15-capmode"
+_VT_PAGE_VER = "vt-ver: 2026-12-15-capmode2"
 _VT_PAGE_EMBED = r"""<!doctype html>
-<!-- vt-ver: 2026-12-15-capmode -->
+<!-- vt-ver: 2026-12-15-capmode2 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -22226,15 +22226,15 @@ button:disabled{opacity:.4;cursor:default}
 #sub-hint{font-size:11px;color:#6e7681;margin:8px 0 0}
 #cap-mode{display:inline-flex;gap:6px;margin-left:8px;vertical-align:middle}
 #cap-mode button{padding:2px 10px;font-size:12px}
-#cap-hist-panel{position:fixed;top:0;right:0;bottom:0;width:50%;min-width:240px;
+#cap-hist-panel{position:fixed;top:0;right:0;bottom:0;width:min(38vw,260px);
   display:none;flex-direction:column;background:rgba(10,13,20,.97);
   border-left:1px solid #2b3648;z-index:99}
 #cap-hist-panel.open{display:flex}
 #cap-hist-head{display:flex;justify-content:space-between;align-items:center;
-  padding:10px 12px;border-bottom:1px solid #2b3648;color:#c9d1d9;font-size:14px}
+  padding:8px 10px;border-bottom:1px solid #2b3648;color:#c9d1d9;font-size:13px}
 #cap-hist-head button{margin:0}
-#cap-hist-body{flex:1;overflow-y:auto;padding:10px 12px;font-size:14px;line-height:1.6}
-#cap-hist-body .hline{margin:0 0 6px;word-break:break-all;color:#c9d1d9}
+#cap-hist-body{flex:1;overflow-y:auto;padding:8px 10px;font-size:13px;line-height:1.5}
+#cap-hist-body .hline{margin:0 0 4px;word-break:break-all;color:#c9d1d9}
 #cap-hist-body .who{color:#58a6ff;font-size:12px;margin-right:6px}
 #cap-hist-body .me .who{color:#3fb950}
 #log{min-height:80px;max-height:220px;overflow-y:auto;font-size:12px;line-height:1.7;
