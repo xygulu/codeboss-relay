@@ -22160,18 +22160,627 @@ def _host_error(code, d, fallback):
                              status=status)
 
 
+_VT_PAGE_VER = "vt-ver: 2026-12-15-capmode"
+_VT_PAGE_EMBED = r"""<!doctype html>
+<!-- vt-ver: 2026-12-15-capmode -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>实时语音测试页</title>
+<!--
+  实时语音能力验收页（realtime-voice-mmpg Task 5，桌面 Chrome 口径；老 WebView 真机归 Task 6）。
+
+  数据流：表单（中继地址+能力 key+secret+产品名+硅基人名，全部用户输入，源码零凭证）
+  → POST /r/voice/session.create 拿凭证四元组 {room_id,uid,token,app_id}
+  → VERTC 入房 + 麦克风采集发布 + 订阅远端音频（si 的 TTS 经 MMPG 由云端放进房间）
+  → 字幕区只认房间消息里的转写帧（TLV 'subv'，火山 AIGC 惯例帧）；当前链路转写经
+    MMPG 泵只到 host、房间内通常无字幕流，没字不是没在听——本页不用本地 ASR 假装字幕。
+  → 停止 = 离开房间 + POST /r/voice/session.stop（页面关了还有 sendBeacon 兜底）。
+
+  第三方 SDK：VERTC H5（@volcengine/rtc@4.69.3，New BSD License，Copyright Beijing
+  Volcano Engine Technology Co., Ltd.）——官方 npm 包经 CDN 原样引入，不进本仓库；
+  主源 jsdelivr、备源 unpkg 双兜底。SDK 是第三方原样引入，不受本仓老 WebView 样式
+  红线约束；本页自己的 CSS/JS 按老红线写（无 flex-gap/可选链/空值合并等新语法）。
+-->
+<script src="https://cdn.jsdelivr.net/npm/@volcengine/rtc@4.69.3/index.min.js"></script>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#0b0e14;color:#e6edf3;
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+  -webkit-text-size-adjust:100%}
+body{padding:16px 16px 40px;max-width:720px;margin:0 auto}
+h1{font-size:17px;margin:0 0 4px}
+.sub{font-size:12px;color:#6e7681;margin:0 0 14px}
+section{background:#11161f;border:1px solid #21283b;border-radius:10px;
+  padding:12px 14px;margin:0 0 12px}
+section h2{font-size:13px;color:#8b949e;margin:0 0 10px;font-weight:600}
+label{display:block;font-size:12px;color:#8b949e;margin:10px 0 4px}
+input[type=text],input[type=password]{width:100%;padding:8px 10px;font-size:14px;
+  background:#0b0e14;color:#e6edf3;border:1px solid #2a3240;border-radius:8px;outline:none}
+input:focus{border-color:#4c8dff}
+.hint{font-size:11px;color:#6e7681;margin:4px 0 0}
+.row{display:flex;align-items:center;margin:0 0 10px;flex-wrap:wrap}
+.btns{margin-top:14px}
+button{padding:9px 18px;margin:0 8px 0 0;font-size:14px;border-radius:8px;border:1px solid #2a3240;
+  background:#1b2230;color:#c9d1d9;font-family:inherit;cursor:pointer}
+button:active{background:#2d3846}
+button.primary{background:#1f4bb8;border-color:#2f5fd6;color:#fff}
+button.danger{background:#7d2a2a;border-color:#a03a3a;color:#ffd9d9}
+button:disabled{opacity:.4;cursor:default}
+.kv{display:flex;align-items:center;font-size:13px;margin:7px 0;min-height:18px}
+.kv .k{flex:0 0 96px;color:#8b949e;font-size:12px}
+.kv .v{color:#e6edf3}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#484f58;margin-right:6px}
+.dot.ok{background:#3fb950}
+.dot.bad{background:#f85149}
+.dot.wait{background:#d29922}
+.bar{flex:1;height:8px;background:#1b2230;border-radius:4px;overflow:hidden;margin-left:8px}
+.bar .fill{height:100%;width:0;background:#3fb950}
+.bar .fill.remote{background:#4c8dff}
+#subtitle{min-height:64px;max-height:180px;overflow-y:auto;font-size:14px;line-height:1.6;
+  background:#0b0e14;border-radius:8px;padding:8px 10px}
+#subtitle .line{margin:0 0 4px}
+#subtitle .who{color:#58a6ff;font-size:12px;margin-right:6px}
+#subtitle .me .who{color:#3fb950}
+#sub-hint{font-size:11px;color:#6e7681;margin:8px 0 0}
+#cap-mode{display:inline-flex;gap:6px;margin-left:8px;vertical-align:middle}
+#cap-mode button{padding:2px 10px;font-size:12px}
+#cap-hist-panel{position:fixed;top:0;right:0;bottom:0;width:50%;min-width:240px;
+  display:none;flex-direction:column;background:rgba(10,13,20,.97);
+  border-left:1px solid #2b3648;z-index:99}
+#cap-hist-panel.open{display:flex}
+#cap-hist-head{display:flex;justify-content:space-between;align-items:center;
+  padding:10px 12px;border-bottom:1px solid #2b3648;color:#c9d1d9;font-size:14px}
+#cap-hist-head button{margin:0}
+#cap-hist-body{flex:1;overflow-y:auto;padding:10px 12px;font-size:14px;line-height:1.6}
+#cap-hist-body .hline{margin:0 0 6px;word-break:break-all;color:#c9d1d9}
+#cap-hist-body .who{color:#58a6ff;font-size:12px;margin-right:6px}
+#cap-hist-body .me .who{color:#3fb950}
+#log{min-height:80px;max-height:220px;overflow-y:auto;font-size:12px;line-height:1.7;
+  background:#0b0e14;border-radius:8px;padding:8px 10px;color:#8b949e;
+  font-family:Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all}
+#log .err{color:#f85149}
+#log .ok{color:#3fb950}
+</style>
+</head>
+<body>
+<h1>实时语音测试页</h1>
+<p class="sub">能力路由在中继，真身在开发机。填一把能力 key（key+secret）、产品名与硅基人名 → 建会话入房，验证收音/播放/字幕/打断。凭证只进运行时，不入源码不入日志。</p>
+
+<section>
+  <h2>接入参数</h2>
+  <label for="f-origin">中继地址（本页经中继打开时已预填；建议经中继打开本页，跨源会被 CORS 拦）</label>
+  <input type="text" id="f-origin" name="origin" placeholder="https://relay.example.com" autocomplete="off">
+  <label for="f-key">能力 key</label>
+  <input type="text" id="f-key" name="key" placeholder="vk…" autocomplete="off">
+  <label for="f-secret">能力 secret</label>
+  <input type="password" id="f-secret" name="secret" placeholder="签发时一次性给出的 secret" autocomplete="off">
+  <p class="hint">secret 只在内存里用，不落 localStorage（其余字段会记住）。</p>
+  <label for="f-product">产品名（不透明字符串键，接入方自己定）</label>
+  <input type="text" id="f-product" name="product" placeholder="例如 my-product" autocomplete="off">
+  <label for="f-si">硅基人名（名片名）</label>
+  <input type="text" id="f-si" name="si_name" placeholder="例如 小话" autocomplete="off">
+  <div class="btns row">
+    <button id="b-status">查忙闲</button>
+    <button id="b-start" class="primary">建会话并入房</button>
+    <button id="b-stop" class="danger" disabled>停止</button>
+  </div>
+</section>
+
+<section>
+  <h2>实时状态</h2>
+  <div class="kv"><span class="k">SDK</span><span class="v"><span class="dot wait" id="d-sdk"></span><span id="v-sdk">检查中…</span></span></div>
+  <div class="kv"><span class="k">会话</span><span class="v"><span class="dot" id="d-sess"></span><span id="v-sess">未开始</span></span></div>
+  <div class="kv"><span class="k">RTC 连接</span><span class="v"><span class="dot" id="d-rtc"></span><span id="v-rtc">—</span></span></div>
+  <div class="kv"><span class="k">远端用户</span><span class="v" id="v-peer">—</span></div>
+  <div class="kv"><span class="k">我的麦克风电平</span><span class="bar"><span class="fill" id="bar-mic"></span></span></div>
+  <div class="kv"><span class="k">远端音量</span><span class="bar"><span class="fill remote" id="bar-remote"></span></span></div>
+</section>
+
+<section>
+  <h2>字幕<span style="font-weight:normal;font-size:12px;color:#6e7681">（只认房间消息里的转写帧）</span><span id="cap-mode"><button id="b-cap-live" class="primary">实时</button><button id="b-cap-hist">历史</button></span></h2>
+  <div id="subtitle"></div>
+  <p id="sub-hint">当前链路里转写（user.audio.transcription.*）经 MMPG 泵只送到开发机，房间内通常没有字幕流——这里没字不代表没在听。若云端往房间发 'subv' 帧，字幕会出现在这里。</p>
+</section>
+
+<div id="cap-hist-panel">
+  <div id="cap-hist-head"><span>字幕历史（新话在底部）</span><button id="b-cap-hist-close">收起</button></div>
+  <div id="cap-hist-body"></div>
+</div>
+
+<section>
+  <h2>日志（凭证不落日志）</h2>
+  <div id="log"></div>
+</section>
+
+<script>
+(function(){
+'use strict';
+/* 本页自己的脚本按老红线写：无可选链/空值合并/replaceAll，函数式为主。 */
+
+var $ = function(id){ return document.getElementById(id); };
+var F = {origin:$('f-origin'), key:$('f-key'), secret:$('f-secret'),
+         product:$('f-product'), si:$('f-si')};
+var B = {status:$('b-status'), start:$('b-start'), stop:$('b-stop')};
+var state = {sessionId:null, joined:false, engine:null, key:'', secret:'', si:'', product:''};
+
+/* ---------- 记忆（secret 除外） ---------- */
+try{
+  F.origin.value = localStorage.getItem('cb_vt_origin') || '';
+  F.key.value = localStorage.getItem('cb_vt_key') || '';
+  F.product.value = localStorage.getItem('cb_vt_product') || '';
+  F.si.value = localStorage.getItem('cb_vt_si') || '';
+}catch(e){}
+if (!F.origin.value && window.location && location.origin &&
+    location.origin.indexOf('http') === 0){
+  F.origin.value = location.origin;   /* 经中继打开时天然就是中继地址 */
+}
+
+/* ---------- 日志与状态行 ---------- */
+function log(msg, cls){
+  var d = document.createElement('div');
+  if (cls) d.className = cls;
+  var t = new Date();
+  function p2(n){ return (n < 10 ? '0' : '') + n; }
+  d.textContent = p2(t.getHours()) + ':' + p2(t.getMinutes()) + ':' + p2(t.getSeconds()) + ' ' + msg;
+  var box = $('log');
+  box.appendChild(d);
+  box.scrollTop = box.scrollHeight;
+}
+function dot(id, cls){ var d = $(id); d.className = 'dot' + (cls ? ' ' + cls : ''); }
+function setSess(text, cls){ $('v-sess').textContent = text; dot('d-sess', cls); }
+function setRtc(text, cls){ $('v-rtc').textContent = text; dot('d-rtc', cls); }
+function bar(id, v){   /* v: SDK 线性音量，兼容 0..255 与 0..1 两种刻度 */
+  var pct = 0;
+  if (typeof v === 'number' && v > 0){
+    pct = v <= 1 ? Math.min(100, Math.round(v * 100))
+                 : Math.min(100, Math.round(v / 255 * 100));
+  }
+  $(id).style.width = pct + '%';
+}
+
+/* ---------- 能力路由 ---------- */
+function apiBase(){
+  var b = (F.origin.value || '').trim().replace(/\/+$/, '');
+  return b;
+}
+function capPost(path, body){
+  return fetch(apiBase() + path, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  }).then(function(r){
+    return r.json().catch(function(){ return {}; }).then(function(d){
+      if (!r.ok || !d || d.ok !== true){
+        var msg = (d && d.error) ? d.error : ('HTTP ' + r.status);
+        if (r.status === 401) msg = '能力凭证无效（' + msg + '）';
+        if (r.status === 409) msg = '该名片已有在途会话（' + msg + '）';
+        if (r.status === 423) msg = '开发机已冻结（' + msg + '）';
+        throw new Error(msg);
+      }
+      return d;
+    });
+  }, function(){
+    throw new Error('请求发不出去：若本页不是经中继打开的，跨源会被浏览器 CORS 拦——请用中继地址/static/voice_test.html 打开本页');
+  });
+}
+function readForm(){
+  var key = (F.key.value || '').trim();
+  var secret = (F.secret.value || '').trim();
+  var product = (F.product.value || '').trim();
+  var si = (F.si.value || '').trim();
+  if (!apiBase()) throw new Error('缺中继地址');
+  if (!key || !secret) throw new Error('缺能力 key / secret');
+  if (!product) throw new Error('缺产品名');
+  if (!si) throw new Error('缺硅基人名');
+  state.key = key; state.secret = secret; state.product = product; state.si = si;
+  try{
+    localStorage.setItem('cb_vt_origin', apiBase());
+    localStorage.setItem('cb_vt_key', key);
+    localStorage.setItem('cb_vt_product', product);
+    localStorage.setItem('cb_vt_si', si);
+  }catch(e){}
+  return true;
+}
+function refreshStatus(){
+  try{ readForm(); }catch(e){ log(e.message, 'err'); return; }
+  var q = '?key=' + encodeURIComponent(state.key) + '&secret=' + encodeURIComponent(state.secret);
+  fetch(apiBase() + '/r/voice/status' + q).then(function(r){
+    return r.json().catch(function(){ return {}; }).then(function(d){
+      if (!r.ok || !d || d.ok !== true){
+        log('查忙闲失败：' + ((d && d.error) || ('HTTP ' + r.status)), 'err');
+        return;
+      }
+      /* 中继把 host 腿的 busy/eligible 重整形为 sessions:[{name,busy}]——
+         必须按这个形状读（review Important 1：顶层没有 busy/eligible 字段） */
+      var sessions = (d && d.sessions) || [];
+      var busyNames = [], freeNames = [], i, s;
+      for (i = 0; i < sessions.length; i++){
+        s = sessions[i] || {};
+        if (s.busy) busyNames.push(s.name || '?');
+        else freeNames.push(s.name || '?');
+      }
+      log('忙闲：在途=[' + busyNames.join(', ') + '] 空闲=[' + freeNames.join(', ') + ']', 'ok');
+    });
+  }, function(){
+    log('查忙闲请求发不出去（跨源 CORS？请经中继打开本页）', 'err');
+  });
+}
+
+/* ---------- 我的语音字幕：2s 增量拉，si 行单行替换（评测⑧对账） ---------- */
+var capSince = 0;
+function capPull(){
+  if (!state.sessionId) return;
+  var q = '?key=' + encodeURIComponent(state.key) + '&secret='
+    + encodeURIComponent(state.secret) + '&si_name=' + encodeURIComponent(state.si)
+    + '&since=' + capSince;
+  fetch(apiBase() + '/r/voice/caption' + q).then(function(r){
+    return r.json().catch(function(){ return {}; });
+  }).then(function(d){
+    if (!d || d.ok !== true || !d.lines || !d.lines.length) return;
+    capSince = d.next || capSince;
+    for (var i = 0; i < d.lines.length; i++){
+      var ln = d.lines[i];
+      if (ln && ln.text){
+        if (ln.who === 'me') capLine('me', ln.text);
+        if (ln.who === 'si') capLine('si', ln.text);
+      }
+    }
+  }, function(){});
+}
+function startCaptionPoll(){
+  if (capPull._timer) clearInterval(capPull._timer);
+  capPull._timer = setInterval(capPull, 2000);
+}
+
+/* ---------- VERTC：入房/收音/播放/字幕 ---------- */
+function ensureSDK(){
+  if (window.VERTC) return Promise.resolve();
+  return new Promise(function(res, rej){
+    $('v-sdk').textContent = '主 CDN 没到，换备用…';
+    var s = document.createElement('script');
+    s.src = 'https://unpkg.com/@volcengine/rtc@4.69.3/index.min.js';
+    s.onload = function(){ if (window.VERTC) res(); else rej(new Error('备用 CDN 的 SDK 没挂到页面')); };
+    s.onerror = function(){ rej(new Error('VERTC SDK 两个 CDN 都没加载到（检查外网）')); };
+    document.head.appendChild(s);
+  });
+}
+function showSdk(){
+  if (window.VERTC){ $('v-sdk').textContent = '已加载 @4.69.3'; dot('d-sdk', 'ok'); }
+  else { $('v-sdk').textContent = '未加载（点「建会话并入房」时自动换备用 CDN）'; dot('d-sdk', 'wait'); }
+}
+function connText(n){
+  var m = {0:'准备中', 1:'已断开', 2:'连接中', 3:'已连接', 4:'重连中', 5:'重连成功', 6:'已断开'};
+  return m[n] || ('状态 ' + n);
+}
+function tlvParse(buf){
+  /* 火山 AIGC 房间消息帧：4 字节 type + 4 字节大端长度 + value（TLV 惯例） */
+  try{
+    var u8 = new Uint8Array(buf);
+    if (!u8 || u8.length < 8) return null;
+    var type = String.fromCharCode(u8[0], u8[1], u8[2], u8[3]);
+    var len = (u8[4] << 24) | (u8[5] << 16) | (u8[6] << 8) | u8[7];
+    var end = 8 + Math.min(len, u8.length - 8);
+    var val = new TextDecoder().decode(u8.subarray(8, end));
+    return {type: type, value: val};
+  }catch(e){ return null; }
+}
+var _capLines = {};
+var _hist = [];          /* 历史面板数据 {who:'me'|'si', text}，按时间先后 */
+var capMode = 'live';    /* 'live'=实时两行 | 'hist'=右侧历史面板（xu 12-15 拍板） */
+function _mkLine(mine){
+  var line = document.createElement('div');
+  line.className = 'line' + (mine ? ' me' : '');
+  var who = document.createElement('span');
+  who.className = 'who';
+  who.textContent = mine ? '我' : 'si';
+  line.appendChild(who);
+  line._body = document.createElement('span');
+  line.appendChild(line._body);
+  /* 实时模式固定两行：我恒在上、si 恒在下——谁先说话都不变序 */
+  var other = _capLines[mine ? 'si' : 'me'];
+  if (mine && other) $('subtitle').insertBefore(line, other);
+  else $('subtitle').appendChild(line);
+  _capLines[mine ? 'me' : 'si'] = line;
+  return line;
+}
+function addSubtitle(text, mine){
+  /* xu 12-15 拍板：字幕单行替换不往上垒——同一说话人只留一行，新话顶旧话 */
+  var line = _capLines[mine ? 'me' : 'si'] || _mkLine(mine);
+  line._body.textContent = text;
+  $('subtitle').scrollTop = $('subtitle').scrollHeight;
+}
+function _histRow(e){
+  var line = document.createElement('div');
+  line.className = 'hline' + (e.who === 'me' ? ' me' : '');
+  var who = document.createElement('span');
+  who.className = 'who';
+  who.textContent = e.who === 'me' ? '我' : 'si';
+  line.appendChild(who);
+  var body = document.createElement('span');
+  body.textContent = e.text;
+  line.appendChild(body);
+  return line;
+}
+function _histScroll(){
+  var b = $('cap-hist-body');
+  b.scrollTop = b.scrollHeight;    /* 新话在底部：追加/合并后自动滚到底 */
+}
+function appendHistLine(e){
+  $('cap-hist-body').appendChild(_histRow(e));
+  _histScroll();
+}
+function renderHist(){
+  var b = $('cap-hist-body');
+  b.innerHTML = '';
+  for (var i = 0; i < _hist.length; i++) b.appendChild(_histRow(_hist[i]));
+  _histScroll();
+}
+function setCapMode(m){
+  capMode = m;
+  $('b-cap-live').className = m === 'live' ? 'primary' : '';
+  $('b-cap-hist').className = m === 'hist' ? 'primary' : '';
+  var p = $('cap-hist-panel');
+  if (m === 'hist'){ renderHist(); p.className = 'open'; }
+  else p.className = '';
+}
+function capLine(who, text){
+  /* 字幕单入口：实时两行 + 历史面板都从这里走。历史去重：subv 帧与 capPull
+     双源可能同句到达，增量刷新按前缀合并顶掉，不另起行不出双行。 */
+  text = String(text || '').trim();
+  if (!text) return;
+  addSubtitle(text, who === 'me');
+  var n = _hist.length;
+  if (n && _hist[n - 1].who === who){
+    var last = _hist[n - 1].text;
+    if (last === text) return;                      /* 双源同句原样：丢 */
+    if (last.indexOf(text) === 0 || text.indexOf(last) === 0){
+      _hist[n - 1].text = last.length >= text.length ? last : text;
+      if (capMode === 'hist'){
+        var rows = $('cap-hist-body').childNodes;
+        if (rows.length) rows[rows.length - 1].lastChild.textContent = _hist[n - 1].text;
+        _histScroll();
+      }
+      return;
+    }
+  }
+  var e = {who: who, text: text};
+  _hist.push(e);
+  if (capMode === 'hist') appendHistLine(e);
+}
+function onRoomFrame(userId, buf){
+  var f = tlvParse(buf);
+  if (!f){ log('房间二进制消息（解析不了）来自 ' + userId); return; }
+  if (f.type === 'subv'){
+    try{
+      var d = JSON.parse(f.value);
+      var items = (d && d.data) || [];
+      for (var i = 0; i < items.length; i++){
+        var it = items[i] || {};
+        if (it.text){
+          var mine = !!(it.userId && it.userId === String(state.uid || ''));
+          capLine(mine ? 'me' : 'si', it.text);
+          $('sub-hint').style.display = 'none';
+        }
+      }
+    }catch(e){ log('subv 帧解析失败'); }
+  } else if (f.type === 'conv'){
+    log('房间状态帧(conv)：' + f.value);
+  } else {
+    log('房间消息(' + f.type + ')：' + f.value);
+  }
+}
+function bindEvents(engine){
+  var E = window.VERTC.events;
+  engine.on(E.onError, function(e){
+    log('SDK 错误：code=' + (e && e.errorCode) + ' ' + ((e && e.message) || ''), 'err');
+  });
+  engine.on(E.onConnectionStateChanged, function(e){
+    var st = e && e.state;
+    if (st === 3 || st === 5){ setRtc(connText(st), 'ok'); }
+    else if (st === 1 || st === 6){ setRtc(connText(st), 'bad'); }
+    else { setRtc(connText(st), 'wait'); }
+    log('RTC 连接：' + connText(st));
+  });
+  engine.on(E.onUserJoined, function(e){
+    var uid = e && e.userInfo && e.userInfo.userId;
+    $('v-peer').textContent = (uid || '?') + '（si 在房）';
+    log('远端进房：' + uid);
+  });
+  engine.on(E.onUserLeave, function(e){
+    var uid = e && e.userInfo && e.userInfo.userId;
+    $('v-peer').textContent = '—（si 离房）';
+    bar('bar-remote', 0);
+    log('远端离房：' + uid, 'err');
+  });
+  engine.on(E.onUserPublishStream, function(e){
+    if (e && e.mediaType === 1){       /* MediaType.AUDIO = 1 */
+      engine.subscribeStream(e.userId, 1).catch(function(er){
+        log('订阅远端音频失败：' + ((er && er.message) || er), 'err');
+      });
+      log('远端音频发布，已订阅：' + e.userId);
+    }
+  });
+  engine.on(E.onUserUnpublishStream, function(e){
+    if (e && e.mediaType === 1){ bar('bar-remote', 0); log('远端音频停发：' + e.userId); }
+  });
+  var _micLogged = false;
+  engine.on(E.onLocalAudioPropertiesReport, function(arr){
+    var v = 0, i, it;
+    for (i = 0; i < (arr || []).length; i++){
+      it = arr[i];
+      if (it && it.streamIndex === 0 && it.audioPropertiesInfo) v = it.audioPropertiesInfo.linearVolume;
+    }
+    if (!_micLogged){ _micLogged = true; log('本地上报原始值：' + JSON.stringify(arr && arr[0])); }
+    bar('bar-mic', v);
+  });
+  engine.on(E.onRemoteAudioPropertiesReport, function(arr){
+    var it = (arr && arr[0]) || null;
+    if (it && it.audioPropertiesInfo) bar('bar-remote', it.audioPropertiesInfo.linearVolume);
+  });
+  engine.on(E.onRoomMessageReceived, function(e){
+    var m = e && e.message;
+    if (m){ log('房间文本消息：' + String(m).slice(0, 120)); }
+  });
+  engine.on(E.onRoomBinaryMessageReceived, function(e){
+    if (e && e.message) onRoomFrame(e.userId, e.message);
+  });
+  engine.on(E.onAutoplayFailed, function(){
+    log('浏览器拦了自动播放：在页面上随便点一下再试', 'err');
+  });
+}
+function joinRTC(d){
+  state.uid = d.uid;
+  state.engine = window.VERTC.createEngine(String(d.app_id));
+  bindEvents(state.engine);
+  setRtc('入房中…', 'wait');
+  state.engine.joinRoom(
+    d.token,
+    String(d.room_id),
+    {userId: String(d.uid),
+     extraInfo: JSON.stringify({user_id: String(d.uid), client: 'voice-test-page'})},
+    {isAutoPublish: true, isAutoSubscribeAudio: true, roomProfileType: 5}  /* chat 场景 */
+  ).then(function(){
+    return state.engine.startAudioCapture();
+  }).then(function(){
+    state.engine.publishStream(1)                           /* MediaType.AUDIO */
+      .catch(function(er){ log('发布流失败：' + ((er && er.message) || er), 'err'); });
+    state.engine.enableAudioPropertiesReport({interval: 300});
+    state.joined = true;
+    setSess('已入房 sid=' + d.session_id, 'ok');
+    B.stop.disabled = false;
+    B.start.disabled = true;
+    log('已入房，麦克风采集+发布中；说话看「我的麦克风电平」，si 回话看「远端音量」', 'ok');
+  }).catch(function(e){
+    log('入房/采集失败：' + ((e && e.message) || e), 'err');
+    var sid = state.sessionId;
+    stopRTC();
+    if (sid){
+      /* 本地退了房，服务端会话还在场：不回收就 409 占死名片槽，且此刻
+         stop 钮未亮、页内无法恢复（review Important 2） */
+      setSess('回收服务端会话…', 'wait');
+      stopBySid(sid);
+    } else {
+      setSess('未开始', '');
+    }
+  });
+}
+function stopRTC(){
+  if (state.engine){
+    try{
+      state.engine.stopAudioCapture().catch(function(){});   /* 异步拒绝不逃逸（Minor 5） */
+      state.engine.leaveRoom().catch(function(){});
+    }catch(e){}
+    try{ window.VERTC.destroyEngine(state.engine); }catch(e){}
+  }
+  state.engine = null;
+  state.joined = false;
+  bar('bar-mic', 0);
+  bar('bar-remote', 0);
+  setRtc('—', '');
+  $('v-peer').textContent = '—';
+  B.stop.disabled = true;
+  B.start.disabled = false;
+}
+
+/* ---------- 会话生命周期 ---------- */
+function startSession(){
+  var form;
+  try{ form = readForm(); }catch(e){ log(e.message, 'err'); return; }
+  B.start.disabled = true;
+  setSess('创建中…', 'wait');
+  log('create：product=' + state.product + ' si=' + state.si);
+  ensureSDK().then(function(){ showSdk(); return capPost('/r/voice/session.create',
+    {key: state.key, secret: state.secret, product: state.product, si_name: state.si});
+  }).then(function(d){
+    /* 凭证四元组只进内存：日志只有 sid 与名片名 */
+    state.sessionId = d.session_id;
+    log('会话已建 sid=' + d.session_id + '（凭证四元组已拿到，不入日志）', 'ok');
+    joinRTC(d);
+    startCaptionPoll();
+  }).catch(function(e){
+    setSess('未开始', '');
+    B.start.disabled = false;
+    log('create 失败：' + e.message, 'err');
+  });
+}
+function stopBySid(sid){
+  /* 服务端回收：session_id + si_name 双认（si_name 能活过中继重启清登记，
+     review Important 3）。回调按捕获的 sid 守卫：飞行中若已点了新 start，
+     旧回调不许抹掉新会话（review Minor 4）。 */
+  return capPost('/r/voice/session.stop', {key: state.key, secret: state.secret,
+    session_id: sid, si_name: state.si}).then(function(){
+      if (state.sessionId === sid){
+        state.sessionId = null;
+        setSess('已停止', '');
+        log('已停：房间已退、名片槽已释放', 'ok');
+      }
+      return true;
+    }).catch(function(e){
+      if (state.sessionId === sid){
+        /* 失败保 sid：停止钮保持可点（重试）、beforeunload beacon 兜底仍在 */
+        B.stop.disabled = false;
+        setSess('停止异常', 'bad');
+        log('session.stop 失败：' + e.message + '（sid 已保留，可再点「停止」重试）', 'err');
+      } else {
+        log('旧会话 ' + sid + ' 回收失败：' + e.message, 'err');
+      }
+      return false;
+    });
+}
+function stopSession(){
+  var sid = state.sessionId;
+  if (!sid){ setSess('未开始', ''); return; }
+  stopRTC();
+  setSess('停止中…', 'wait');
+  stopBySid(sid);
+}
+
+/* ---------- 页面关了也要把会话停掉（1:1 槽不能被浏览器孤儿占死） ---------- */
+window.addEventListener('beforeunload', function(){
+  var s = state.sessionId;
+  if (s && state.key && state.secret){
+    try{
+      var body = JSON.stringify({key: state.key, secret: state.secret,
+                                 session_id: s, si_name: state.si});
+      navigator.sendBeacon(apiBase() + '/r/voice/session.stop',
+                           new Blob([body], {type: 'application/json'}));
+    }catch(e){}
+  }
+});
+
+B.status.addEventListener('click', refreshStatus);
+B.start.addEventListener('click', startSession);
+B.stop.addEventListener('click', stopSession);
+$('b-cap-live').addEventListener('click', function(){ setCapMode('live'); });
+$('b-cap-hist').addEventListener('click', function(){ setCapMode('hist'); });
+$('b-cap-hist-close').addEventListener('click', function(){ setCapMode('live'); });
+_mkLine(true); _mkLine(false);   /* 实时两行先立起来：我在上、si 在下（空着也占位） */
+showSdk();
+log('填好接入参数后：先「查忙闲」确认名片空闲，再「建会话并入房」；打断=直接说话（云端打断）或点「停止」。');
+})();
+</script>
+</body>
+</html>
+"""
+
 async def r_voice_test_page(request):
     """GET /static/voice_test.html — 实时语音测试页（同源打开，免 CORS）。
 
-    页面唯一源在 host 仓 host/static/voice_test.html，部署时随 relay.py
-    一并放到同目录；文件缺席时 404 并写明放法（2026-12-14 实测三堵墙：
-    本地页面打 host 405 / 跨源打中继被 CORS 拦 / 中继不伺服页面 404，
-    本路由收口最后那堵）。"""
+    页面唯一源在 host 仓 host/static/voice_test.html，内嵌副本随 relay.py
+    发版同步；同目录 sidecar 只在含当前版本标记时优先（部署方显式放的新页），
+    旧 sidecar 让位内嵌——/r/update 只推 relay.py 一个文件，sidecar 会滞留旧版
+    （2026-12-15 现场：路由已新、页面仍旧，字幕只见主人不见硅基人，根因即此；
+    2026-12-14 三堵墙教训仍由本路由收口，内嵌兜底后不再 404）。"""
     p = _pathlib.Path(__file__).with_name("voice_test.html")
-    if not p.is_file():
-        return web.Response(status=404,
-                            text="voice_test.html 未部署：与 relay.py 同目录放置后重启")
-    return web.Response(body=p.read_bytes(), content_type="text/html",
+    try:
+        if _VT_PAGE_VER in p.read_text("utf-8"):
+            return web.Response(body=p.read_bytes(), content_type="text/html",
+                                headers={"Cache-Control": "no-store"})
+    except (OSError, UnicodeDecodeError):
+        pass
+    return web.Response(text=_VT_PAGE_EMBED, content_type="text/html",
                         headers={"Cache-Control": "no-store"})
 
 
