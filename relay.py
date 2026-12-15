@@ -2068,7 +2068,8 @@ def caps_payload():
 # devices/device 除外：自建机管理员的最低运维工具（RELAY_ADMIN_TOKEN 鉴权，无 token 即 401）。
 _SELFHOST_KEEP = frozenset(("/r/admin_api/devices", "/r/admin_api/device"))
 _OFFICIAL_ONLY = frozenset((
-    "/r/plans", "/r/plans_ver", "/r/promo", "/r/tts",
+    "/r/plans", "/r/plans_ver", "/r/promo", "/r/tts", "/r/tts_stream",
+    "/r/voice/session.create", "/r/voice/session.stop", "/r/voice/status",
     "/api/plan", "/api/pay_create", "/api/pay_status",
     "/r/pay/create", "/r/pay/notify", "/r/pay/status",
     "/api/apk_ver", "/api/ios_ver", "/api/host_ver", "/api/mac_ver",
@@ -2168,6 +2169,12 @@ def db_init(path):
       name TEXT, kind TEXT, role TEXT DEFAULT 'member',
       added_by INTEGER, updated_at REAL,
       PRIMARY KEY(team_id, device_id, agent_id));
+    /* 硅基成员移出墓碑（对照 team_node_excluded）：手动移出落行——host 扫描
+       自动挂（/r/team_silicon_add auto:1）被挡不顶回；手动挂硅基（无 auto）
+       即清行（人为意图）。 */
+    CREATE TABLE IF NOT EXISTS team_silicon_gone(
+      team_id TEXT NOT NULL, device_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+      removed_at REAL, PRIMARY KEY(team_id, device_id, agent_id));
     /* 节点 agent 库存：host 连接时全量上报（挂硅基成员的来源）。 */
     CREATE TABLE IF NOT EXISTS node_agents(
       device_id TEXT NOT NULL, agent_id TEXT NOT NULL,
@@ -2176,7 +2183,7 @@ def db_init(path):
     /* contacts=好友关系边（friend_req/ok/friends，见聊天区 handler）；
        agent_owner=硅基人个人归属（预留：本期零写入零 API）。
        不变式：硅基人现必属人类或团队、无独立态；身份(node_agents)与归属
-       (边表)分离——未来独立=加 agent_registry 重指边表，这几张表零迁移。 */
+       (边表)分离——稳定身份已落 agent_registry（P3-1，见下）。 */
     CREATE TABLE IF NOT EXISTS contacts(
       owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL,
       target_kind TEXT NOT NULL, target_id TEXT NOT NULL,
@@ -2186,6 +2193,23 @@ def db_init(path):
       device_id TEXT NOT NULL, agent_id TEXT NOT NULL,
       owner_uid INTEGER, created REAL,
       PRIMARY KEY(device_id, agent_id));
+    /* 硅基人稳定身份（P3 社交网络，裁定 R-c）：silicon_id 服务端首见分配
+       （uuid4().hex[:16]），(device_id,agent_id) 绑定唯一（唯一索引兜底并发）。
+       未来搬家=改绑 API（后置）；注册表是新增维度不是替换——chat_msgs 的
+       si:<dev>:<ag> 发送者串不动（会话不可搬）。 */
+    CREATE TABLE IF NOT EXISTS agent_registry(
+      silicon_id TEXT PRIMARY KEY, device_id TEXT NOT NULL,
+      agent_id TEXT NOT NULL, created REAL);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_registry_pair
+      ON agent_registry(device_id, agent_id);
+    /* 硅基人公开档案快照（P3-2，裁定 R-d：host 事实源、开放/保存时推送存储，
+       不做逐次回读）。只存允许清单六字段（name/kind/desc/avatar/role/skills）——
+       清单外字段名（persona/discipline/seed/cwd/launch）在 /api/silicon_pub
+       收口即剥、结构性不落库（隐私红线；R-g：清单 relay/host 各自钉死）。
+       open=开放标记默认 0（私有；R-f 管理员开关，开关端点 P3-3 落）。 */
+    CREATE TABLE IF NOT EXISTS silicon_pub(
+      silicon_id TEXT PRIMARY KEY, name TEXT, kind TEXT, desc TEXT, avatar TEXT,
+      role TEXT, skills TEXT, open INTEGER DEFAULT 0, team_id TEXT, updated REAL);
     CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, team_id TEXT NOT NULL,
       type TEXT NOT NULL, title TEXT, home_device TEXT, created_by INTEGER,
       created REAL, last_ts REAL DEFAULT 0, last_text TEXT DEFAULT '');
@@ -2408,6 +2432,16 @@ def db_init(path):
       memo TEXT NOT NULL DEFAULT '',
       chat TEXT NOT NULL DEFAULT '[]',    -- JSON [{role,text}]，最多 24 条
       ts REAL);
+    /* 实时语音能力 key（裁定 7）：外部产品够不到 NAT 后的 host，中继是门面。
+       发证沿用 devices 的口径扩展（id 公开 + secret 私密 + 标志位吊销）：
+       管理员后台签发给接入方产品，绑死一台开发机——路由即鉴权的副产品，
+       key 只能驱动它绑的那台 host。label 是产品备注（自由文本不参与逻辑；
+       product 全程是不透明字符串键，无产品名硬编码，Review Focus 5）。 */
+    CREATE TABLE IF NOT EXISTS cap_keys(
+      id TEXT PRIMARY KEY, secret TEXT NOT NULL, label TEXT DEFAULT '',
+      dev TEXT NOT NULL, created REAL,
+      revoked REAL DEFAULT 0,             -- 0=有效；>0=吊销时刻（冻结同款标志位）
+      last_used REAL DEFAULT 0);
     """)
     for stmt in ("ALTER TABLE svc_daily ADD COLUMN metric REAL DEFAULT 0",
                  # 登记那一刻的端类型（web/app）：浏览器要按闲置踢人，
@@ -2495,6 +2529,7 @@ def db_init(path):
             pass
     _migrate_users_products(db)   # 端权限列（同样幂等）
     _migrate_teams(db)            # 存量设备 owner 收进默认团队（幂等）
+    _registry_backfill(db)        # P3-1 稳定身份：team_silicon 既有行首见即登记（幂等）
     # 时长包余额一次性从「分钟」换算成「秒」：老库里 min 有值的行换算后清 0，
     # 所以只会跑一次。这是用户已经买到的余额，不能当成历史丢掉。
     try:
@@ -2553,6 +2588,41 @@ def _use_key(seat):
     return s if s.startswith("i:") else "c:" + s
 
 
+def _registry_staple(db, dev, agent):
+    """(device_id,agent_id) → silicon_id 首见登记（P3-1，裁定 R-c）：已有绑定
+    直接回旧 id（重跑/重连幂等，永不换号），没有才分配 uuid4().hex[:16]。
+    唯一索引兜底并发双插；不 commit（由调用方随业务同事务落账）。"""
+    dev, agent = str(dev or "").strip(), str(agent or "").strip()
+    if not dev or not agent:
+        return None
+    row = db.execute("SELECT silicon_id FROM agent_registry "
+                     "WHERE device_id=? AND agent_id=?", (dev, agent)).fetchone()
+    if row:
+        return row[0]
+    for _ in range(3):          # 64bit 随机 id 碰撞可忽略，重试只是卫生
+        sid = uuid.uuid4().hex[:16]
+        try:
+            db.execute("INSERT INTO agent_registry(silicon_id,device_id,agent_id,"
+                       "created) VALUES(?,?,?,?)", (sid, dev, agent, time.time()))
+            return sid
+        except sqlite3.IntegrityError:
+            row = db.execute("SELECT silicon_id FROM agent_registry "
+                             "WHERE device_id=? AND agent_id=?",
+                             (dev, agent)).fetchone()
+            if row:
+                return row[0]   # 并发同对已登记：用那行的 id
+    return None
+
+
+def _registry_backfill(db):
+    """老库迁移：team_silicon 既有行首见即登记（幂等——已登记对原 id 保留，
+    重跑 db_init 零重复零换号）。"""
+    for dev, agent in db.execute(
+            "SELECT DISTINCT device_id,agent_id FROM team_silicon").fetchall():
+        _registry_staple(db, dev, agent)
+    db.commit()
+
+
 def meta_key(db):
     row = db.execute("SELECT v FROM meta WHERE k='secret'").fetchone()
     if row:
@@ -2608,7 +2678,9 @@ def check_acct_tok(app, db, tok):
 # 隐含（同 _relay_dev_call「账号/设备归中继」的架构口径）。白名单只圈聊天面：
 # 账号/计费/设备管理面绝不认设备头，只有 cookie 能到。
 _DEV_UID_PATHS = ("/r/chats", "/r/chat_", "/r/teams", "/r/team_",
-                  "/r/friends", "/r/friend_", "/r/timeline", "/r/briefing")
+                  "/r/friends", "/r/friend_", "/r/timeline", "/r/briefing",
+                  "/r/silicon_")   # P3-3 搜索/名片：登录即可=设备代账号同认
+                  # （GET 面；/r/silicon_use_* P3-4 写面照旧受冻结机只读闸管）
 
 
 def _uid_from_dev(request):
@@ -14354,12 +14426,24 @@ async def r_team_roster(request):
         "SELECT uid,role FROM team_members WHERE team_id=? ORDER BY "
         "CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END",
         (tid,)).fetchall()]
-    silicon = [{"device_id": dv, "agent_id": ag, "name": n, "kind": k, "role": sr}
-               for dv, ag, n, k, sr in db.execute(
-        "SELECT device_id,agent_id,name,kind,role FROM team_silicon "
-        "WHERE team_id=? ORDER BY updated_at", (tid,)).fetchall()]
+    silicon = [{"device_id": dv, "agent_id": ag, "name": n, "kind": k, "role": sr,
+                "silicon_id": sid}      # P3-1：稳定 id 随行（老行 boot 已 backfill）
+               for dv, ag, n, k, sr, sid in db.execute(
+        "SELECT s.device_id,s.agent_id,s.name,s.kind,s.role,r.silicon_id "
+        "FROM team_silicon s LEFT JOIN agent_registry r "
+        "ON r.device_id=s.device_id AND r.agent_id=s.agent_id "
+        "WHERE s.team_id=? ORDER BY s.updated_at", (tid,)).fetchall()]
     nodes = _team_nodes_payload(request.app, db, tid)
     if role in ("owner", "admin"):
+        # P3-2：开放标记随行（墓碑同口径——管理面事实只给 owner/admin，member
+        # 视角不带该键）。无快照行=0 默认私有；open 的开关端点 P3-3 落。
+        opens = {r[0]: (r[1] or 0) for r in db.execute(
+            "SELECT p.silicon_id,p.open FROM silicon_pub p "
+            "JOIN agent_registry r ON r.silicon_id=p.silicon_id "
+            "JOIN team_silicon s ON s.device_id=r.device_id AND s.agent_id=r.agent_id "
+            "WHERE s.team_id=?", (tid,)).fetchall()}
+        for srow in silicon:
+            srow["open"] = int(opens.get(srow.get("silicon_id"), 0))
         for did, name in db.execute(
                 "SELECT x.device_id,d.name FROM team_node_excluded x "
                 "JOIN devices d ON d.id=x.device_id WHERE x.team_id=? "
@@ -14389,16 +14473,27 @@ async def _team_write(request, min_role):
 
 
 def _node_agents_store(db, dev, agents):
-    """host 连接时全量上报 agent 库存：同设备整体替换（旧条目不残留）。"""
+    """host 连接时全量上报 agent 库存：同设备整体替换（旧条目不残留）。
+    落行即 staple silicon_id（P3-1）：库存身份首见登记，重连幂等不换号。
+    替换后被移除名片的公开快照跟着清（P3-2：host 是事实源，删名片后 CRUD
+    补推推缺了的名册即触发；不删会在搜索面留下死人的公开档案）。"""
+    old = {r[0] for r in db.execute(
+        "SELECT agent_id FROM node_agents WHERE device_id=?", (dev,)).fetchall()}
+    kept = set()
     db.execute("DELETE FROM node_agents WHERE device_id=?", (dev,))
     for a in agents or []:
         aid = str(a.get("id") or "").strip()
         if not aid:
             continue
+        kept.add(aid)
         db.execute("INSERT OR REPLACE INTO node_agents(device_id,agent_id,name,kind,"
                    "updated_at) VALUES(?,?,?,?,?)",
                    (dev, aid, str(a.get("name") or "")[:80],
                     str(a.get("kind") or a.get("id") or "")[:40], time.time()))
+        _registry_staple(db, dev, aid)
+    for aid in old - kept:   # P3-2：名片没了，公开档案快照一并清
+        db.execute("DELETE FROM silicon_pub WHERE silicon_id IN (SELECT silicon_id "
+                   "FROM agent_registry WHERE device_id=? AND agent_id=?)", (dev, aid))
     db.commit()
 
 
@@ -14422,6 +14517,91 @@ async def h_node_agents(request):
     agents = d["agents"][:200]
     _node_agents_store(_db(request.app), dev, agents)
     return web.json_response({"ok": True, "n": len(agents)})
+
+
+# 公开字段允许清单（P3-2，裁定 R-g：relay 侧钉死，host 侧同名单另行钉）。
+# 清单外键名在 h_silicon_pub 组装行时根本不读——persona/discipline/seed/cwd/
+# launch 喂进来也不落库（隐私红线，结构性排除不是过滤式排除）。
+_SILICON_PUB_FIELDS = ("name", "kind", "desc", "avatar", "role", "skills")
+_SILICON_PUB_CAP = {"name": 80, "kind": 40, "desc": 200, "avatar": 200,
+                    "role": 200, "skills": 64}
+
+
+async def h_silicon_pub(request):
+    """POST /api/silicon_pub —— host 推公开档案快照（P3-2，裁定 R-d：host 是
+    档案事实源，开放/保存时推送，不做逐次回读）。开发机凭证同 h_node_agents
+    家族（X-CB-Dev/X-CB-Sec）。寻址二选一：silicon_id（须已登记且绑在本设备
+    名下）或 id（=本机 agent 库存键，首推即 staple 绑定）。只落允许清单六字段；
+    清单外键名收口即剥、永不落库。payload 里的 open 开口即弃、永不读（open
+    唯一写者=/r/team_silicon_perm，P3-2 fix1 裁定——host 即使回归也写不了开关，
+    本端点只保旧值：无旧行=0 默认私有）。team 不带则从 team_silicon 现取（host
+    不知道中继团队 id）。快照正文（含用户可写的 desc/role）不进日志。"""
+    dev = (request.headers.get("X-CB-Dev") or "").strip()
+    sec = (request.headers.get("X-CB-Sec") or "").strip()
+    if not dev:
+        return _json_err("未登录或设备未选", 401)
+    db = _db(request.app)
+    row = db.execute("SELECT secret FROM devices WHERE id=?", (dev,)).fetchone()
+    if not row or not hmac.compare_digest(row[0], sec):
+        return _json_err("未登录或设备未选", 401)
+    try:
+        d = await request.json()
+    except Exception:
+        return _json_err("格式不对")
+    if not isinstance(d, dict):
+        return _json_err("格式不对")
+    # open 开口即弃（唯一写者=/r/team_silicon_perm，P3-2 fix1 裁定）：结构性
+    # 不读 payload 的 open——host 即使回归带上也写不了开关，不是约定是代码
+    d.pop("open", None)
+    # 寻址：silicon_id 直给（须已登记且绑在本设备名下——不收跨设备改档）或
+    # 本机 agent id（首推即 staple 绑定）
+    sid = str(d.get("silicon_id") or "").strip()
+    pair = None
+    if sid:
+        pair = db.execute("SELECT device_id,agent_id FROM agent_registry "
+                          "WHERE silicon_id=?", (sid,)).fetchone()
+        if not pair or pair[0] != dev:
+            return _json_err("silicon_id 未登记")
+    else:
+        aid = str(d.get("id") or "").strip()
+        if not aid:
+            return _json_err("缺 silicon_id 或 id")
+        sid = _registry_staple(db, dev, aid)
+        if not sid:
+            return _json_err("缺 silicon_id 或 id")
+        pair = (dev, aid)
+    # 允许清单投影：只读六键，清单外键名（persona/seed/cwd/launch…）不碰
+    vals = []
+    for k in _SILICON_PUB_FIELDS:
+        v = d.get(k)
+        if k == "skills":
+            out = []
+            for x in (v if isinstance(v, list) else [])[:64]:
+                s = str(x or "").strip()[:64]
+                if s and s not in out:
+                    out.append(s)
+            vals.append(json.dumps(out, ensure_ascii=False))
+        else:
+            vals.append(str(v or "")[:_SILICON_PUB_CAP[k]])
+    team = str(d.get("team") or "").strip()[:40]
+    if not team:
+        trow = db.execute("SELECT team_id FROM team_silicon WHERE device_id=? "
+                          "AND agent_id=? ORDER BY updated_at DESC LIMIT 1",
+                          pair).fetchone()
+        team = trow[0] if trow else None
+    # open 不收自 payload（上面已弃）：保旧值为唯一语义（无旧行=0 默认私有）
+    old = db.execute("SELECT open FROM silicon_pub WHERE silicon_id=?",
+                     (sid,)).fetchone()
+    open_v = (old[0] if old else 0) or 0
+    db.execute("INSERT INTO silicon_pub(silicon_id,name,kind,desc,avatar,role,"
+               "skills,open,team_id,updated) VALUES(?,?,?,?,?,?,?,?,?,?) "
+               "ON CONFLICT(silicon_id) DO UPDATE SET name=excluded.name,"
+               "kind=excluded.kind,desc=excluded.desc,avatar=excluded.avatar,"
+               "role=excluded.role,skills=excluded.skills,open=excluded.open,"
+               "team_id=excluded.team_id,updated=excluded.updated",
+               (sid, *vals, open_v, team, time.time()))
+    db.commit()
+    return web.json_response({"ok": True, "silicon_id": sid})
 
 
 async def r_team_new(request):
@@ -14502,12 +14682,20 @@ async def r_team_member_del(request):
 
 
 async def r_team_silicon_add(request):
-    """挂硅基成员：从团队节点的 agent 库存选（不在库存/节点不在团队 → 403）。"""
+    """挂硅基成员：从团队节点的 agent 库存选（不在库存/节点不在团队 → 403）。
+    auto 真值=host 扫描自动挂通道：曾被手动移出（team_silicon_gone 墓碑在）
+    → 409 不顶回；手动（无 auto）挂硅基=人为意图，清墓碑后照常入队（同事务
+    提交，校验不过则墓碑也不动）。"""
     got = await _team_write(request, "admin")
     if isinstance(got, web.Response):
         return got
     uid, db, data, actor = got
     team, dev, agent = data.get("team"), data.get("device") or "", data.get("agent") or ""
+    if data.get("auto") and db.execute(
+            "SELECT 1 FROM team_silicon_gone WHERE team_id=? AND device_id=? "
+            "AND agent_id=?", (team, dev, agent)).fetchone():
+        return web.json_response({"ok": False, "error": "曾被移出，不自动挂回"},
+                                 status=409)
     if not db.execute("SELECT 1 FROM team_nodes WHERE team_id=? AND device_id=?",
                       (team, dev)).fetchone():
         return _json_err("节点不在这个团队", 403)
@@ -14515,9 +14703,14 @@ async def r_team_silicon_add(request):
                      (dev, agent)).fetchone()
     if not inv:
         return _json_err("agent 不在该节点库存", 403)
+    if not data.get("auto"):
+        # 手动挂硅基=人为意图：清墓碑（自动挂回通道自此恢复）
+        db.execute("DELETE FROM team_silicon_gone WHERE team_id=? AND device_id=? "
+                   "AND agent_id=?", (team, dev, agent))
     db.execute("INSERT INTO team_silicon(team_id,device_id,agent_id,name,kind,role,"
                "added_by,updated_at) VALUES(?,?,?,?,?,'member',?,?)",
                (team, dev, agent, inv[0], inv[1], uid, time.time()))
+    _registry_staple(db, dev, agent)   # P3-1：落行即绑定稳定身份
     db.commit()
     return web.json_response({"ok": True})
 
@@ -14543,13 +14736,18 @@ async def r_team_silicon_role(request):
 
 
 async def r_team_silicon_del(request):
-    """移出硅基成员。"""
+    """移出硅基成员。落墓碑（对照 r_team_node_del「重连不自动挂回」）：手动
+    移出后 host 扫描自动挂（auto:1）被 409 挡；手动挂硅基即清墓碑。"""
     got = await _team_write(request, "admin")
     if isinstance(got, web.Response):
         return got
     uid, db, data, actor = got
     db.execute("DELETE FROM team_silicon WHERE team_id=? AND device_id=? AND agent_id=?",
                (data["team"], data.get("device") or "", data.get("agent") or ""))
+    db.execute("INSERT OR REPLACE INTO team_silicon_gone(team_id,device_id,agent_id,"
+               "removed_at) VALUES(?,?,?,?)",
+               (data["team"], data.get("device") or "", data.get("agent") or "",
+                time.time()))
     db.commit()
     return web.json_response({"ok": True})
 
@@ -14585,6 +14783,316 @@ async def r_team_node_del(request):
                    "VALUES(?,?,?)", (team, dev, time.time()))
     db.commit()
     return web.json_response({"ok": True})
+
+
+# ---------- 硅基人社交面（P3-3）：开放开关 + 跨团队搜索 + 公开名片 ----------
+# open 列全系统唯一写点=/r/team_silicon_perm（P3-2 fix1 裁定：/api/silicon_pub
+# 开口即弃 payload 的 open）；搜索/名片只读投影，回包九键契约
+# {silicon_id,name,kind,desc,avatar,role,skills,team_name,open}——persona/
+# discipline/seed/cwd/launch 结构性不进（R-g 隐私红线）。
+
+async def r_team_silicon_perm(request):
+    """开放开关（P3-3，R-f 管理员开关）：团队 admin/owner 可把本团队硅基人的
+    公开档案置 open=1（进全平台搜索/名片面）或关回 0。入参 open 归一 0/1，
+    其他值 400；重设同值幂等 200。silicon 未登记 / 无公开档案快照 / 不在本
+    团队 → 404（同一响应，不区分缺失种类=无存在 oracle；也别团管理员拿别团
+    silicon_id 借本团身份刷开关）。写后名册 open 标记（owner/admin 视角）
+    随之可见（r_team_roster 直读 silicon_pub.open）。"""
+    got = await _team_write(request, "admin")
+    if isinstance(got, web.Response):
+        return got
+    uid, db, data, actor = got
+    sid = str(data.get("silicon_id") or "").strip()
+    raw = data.get("open")
+    op = 1 if raw in (1, "1", True) else (0 if raw in (0, "0", False) else None)
+    if op is None:
+        return _json_err("open 只能是 0 或 1")
+    if not sid:
+        return _json_err("不存在", 404)
+    row = db.execute(
+        "SELECT r.silicon_id FROM agent_registry r "
+        "JOIN silicon_pub p ON p.silicon_id=r.silicon_id "
+        "JOIN team_silicon s ON s.device_id=r.device_id AND s.agent_id=r.agent_id "
+        "WHERE r.silicon_id=? AND s.team_id=?", (sid, data["team"])).fetchone()
+    if not row:
+        return _json_err("不存在", 404)
+    db.execute("UPDATE silicon_pub SET open=? WHERE silicon_id=?", (op, sid))
+    db.commit()
+    return web.json_response({"ok": True, "silicon_id": sid, "open": op})
+
+
+def _silicon_pub_row(db, row):
+    """silicon_pub 行 → 九键契约行（搜索/名片共用出口形状）。skills 存的是
+    JSON 串，出口还原列表；team_name 由 teams join 取，team_id NULL（P3-2
+    seam：卡片卸下团队未级联清除的中间态）或团队已散 → null，行照回。
+    只投允许清单字段，结构性键名根本不在组装面里。"""
+    sid, name, kind, desc, avatar, role, skills, open_v, team_id = row
+    tname = None
+    if team_id:
+        t = db.execute("SELECT name FROM teams WHERE id=?", (team_id,)).fetchone()
+        tname = t[0] if t else None
+    try:
+        sk = json.loads(skills) if skills else []
+        if not isinstance(sk, list):
+            sk = []
+    except Exception:
+        sk = []
+    return {"silicon_id": sid, "name": name, "kind": kind, "desc": desc,
+            "avatar": avatar, "role": role, "skills": sk,
+            "team_name": tname, "open": int(open_v or 0)}
+
+
+async def r_silicon_search(request):
+    """跨团队搜索（P3-3，R-e 全平台开放）：登录即可（人 cookie 或设备代账号）。
+    只扫 silicon_pub open=1 行（LIKE 扫 name/desc/role/skills 够用，不建 FTS）；
+    q 空 400；cap 50；限流照 devsearch 先例走 rate_ok 类别。回包行=九键契约
+    （P3-5 前端与并行手机道共用）。快照正文不进日志。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    if not rate_ok(request.remote or "?", "sisearch", 600):
+        return _json_err("过于频繁", 429)
+    q = (request.query.get("q") or request.rel_url.query.get("q") or "").strip()
+    if not q:
+        return _json_err("搜索词不能为空")
+    db = _db(request.app)
+    like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    rows = db.execute(
+        "SELECT silicon_id,name,kind,desc,avatar,role,skills,open,team_id "
+        "FROM silicon_pub WHERE open=1 AND "
+        "(name LIKE ? ESCAPE '\\' OR desc LIKE ? ESCAPE '\\' "
+        "OR role LIKE ? ESCAPE '\\' OR skills LIKE ? ESCAPE '\\') "
+        "ORDER BY updated DESC LIMIT 50",
+        (like, like, like, like)).fetchall()
+    return web.json_response({"ok": True,
+                              "rows": [_silicon_pub_row(db, r) for r in rows]})
+
+
+async def r_silicon_card(request):
+    """公开名片读（P3-3）：登录即可；open=1 全平台可读，或请求者有 accepted
+    使用边（contacts target_kind='si'，边由 P3-4 写入、本任务只读判定）才回；
+    否则 404——与不存在同一响应，无存在 oracle。回包=搜索同款九键契约行。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    sid = (request.query.get("id") or request.rel_url.query.get("id") or "").strip()
+    db = _db(request.app)
+    row = db.execute(
+        "SELECT silicon_id,name,kind,desc,avatar,role,skills,open,team_id "
+        "FROM silicon_pub WHERE silicon_id=?", (sid,)).fetchone() if sid else None
+    if not row:
+        return _json_err("不存在", 404)
+    if not (row[7] or 0) and not db.execute(
+            "SELECT 1 FROM contacts WHERE owner_kind='u' AND owner_id=? "
+            "AND target_kind='si' AND target_id=? AND status='accepted'",
+            (str(uid), sid)).fetchone():
+        return _json_err("不存在", 404)
+    return web.json_response({"ok": True, "card": _silicon_pub_row(db, row)})
+
+
+# ---------- 邀请同意制（P3-4）：open=0 硅基人的申请-审批通道 ----------
+# 使用权走 contacts si 边：accepted=「该 uid 获准使用该 silicon」，跨团队 DM 与
+# 拉群共用一张闸（不区分 DM 边/群边）。open 仍是唯一开关，本区零写
+# silicon_pub.open。无拒绝端点：admin 不批=自然冷处理。申请 msg 是人际留言，
+# 不进日志；推帧只带必要字段（persona 等私字段结构性不进）。
+
+def _si_use_allowed(db, uids, team, device_id, agent_id):
+    """跨团队使用权闸（r_chat_new 与 r_chat_member_add 的 si 闸 OR 分支共用）：
+    si 成员可入 = 同团队登记 OR open=1 OR（uids 中任一人与该 si 有 accepted
+    使用边）。uids=拉人者与群主（建群时二者同一人，只传建群者）。"""
+    if db.execute("SELECT 1 FROM team_silicon WHERE team_id=? AND device_id=? "
+                  "AND agent_id=?", (team, device_id, agent_id)).fetchone():
+        return True
+    row = db.execute(
+        "SELECT r.silicon_id, COALESCE(p.open,0) FROM agent_registry r "
+        "LEFT JOIN silicon_pub p ON p.silicon_id=r.silicon_id "
+        "WHERE r.device_id=? AND r.agent_id=?", (device_id, agent_id)).fetchone()
+    if not row:
+        return False
+    if row[1]:
+        return True
+    for u in uids:
+        if u is not None and db.execute(
+                "SELECT 1 FROM contacts WHERE owner_kind='u' AND owner_id=? "
+                "AND target_kind='si' AND target_id=? AND status='accepted'",
+                (str(u), row[0])).fetchone():
+            return True
+    return False
+
+
+def _sir_resolve(db, m):
+    """P3-5 寻址别名：'sir:<silicon_id>' → 规范 'si:<device_id>:<agent_id>' 成员键
+    （agent_registry 对 silicon_id 唯一绑定，一对一无歧义）；非 sir: 键原样返回。
+    无此登记返回 None——调用方按既有「硅基成员不在这个团队」403 口径回（不区分
+    不存在，无存在 oracle）。这是寻址别名不是新语义：闸仍走 _si_use_allowed
+    原样判定，台账（chat_members）只存规范键，下游发送/召唤/设备闸零改动；
+    公开面九键只含 silicon_id，跨团队 DM/拉群靠它寻址（dev/ag 不出面）。"""
+    s = str(m or "")
+    if not s.startswith("sir:"):
+        return s
+    row = db.execute("SELECT device_id,agent_id FROM agent_registry "
+                     "WHERE silicon_id=?", (s[4:],)).fetchone()
+    if not row:
+        return None
+    return "si:%s:%s" % (row[0], row[1])
+
+
+def _si_teams(db, sid):
+    """silicon_id 当前挂载的团队 id 列表（审批权限锚与推帧扇出的来源）。"""
+    return [r[0] for r in db.execute(
+        "SELECT s.team_id FROM team_silicon s JOIN agent_registry r "
+        "ON r.device_id=s.device_id AND r.agent_id=s.agent_id "
+        "WHERE r.silicon_id=?", (sid,)).fetchall()]
+
+
+def _si_name(db, sid):
+    """推帧用的名字：公开档案名优先，回落任一挂载行名，都没有则空串。"""
+    row = db.execute("SELECT name FROM silicon_pub WHERE silicon_id=?",
+                     (sid,)).fetchone()
+    if row and row[0]:
+        return row[0]
+    row = db.execute("SELECT s.name FROM team_silicon s JOIN agent_registry r "
+                     "ON r.device_id=s.device_id AND r.agent_id=s.agent_id "
+                     "WHERE r.silicon_id=? LIMIT 1", (sid,)).fetchone()
+    return row[0] if row and row[0] else ""
+
+
+async def r_silicon_use_req(request):
+    """POST /r/silicon_use_req {silicon_id, msg?}（登录即可；msg 缺省空串、截
+    200）：给 open=0 的跨团队硅基人提使用申请。目标须已登记且挂在某团队（未
+    登记/未挂载同一 404=无存在 oracle，与 card 同口径）；open=1 或申请者已在
+    挂载团队 → 400 无需申请；已 accepted → 200 已批准短路；已有 pending →
+    200 幂等（msg 可更新、不重复推帧，friend_req 家族先例）；否则落 pending
+    边（owner=申请者 uid、target_kind='si'）并给目标团队在线设备推
+    silicon_use_req 帧（friend_req 家族同款扇出，按设备去重）。限流挂 sireq
+    类别（防骚扰面）。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    if not rate_ok(request.remote or "?", "sireq", 60):
+        return _json_err("过于频繁", 429)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    db = _db(request.app)
+    sid = str(data.get("silicon_id") or "").strip()
+    msg = str(data.get("msg") or "").strip()[:200]
+    if not sid or not db.execute("SELECT 1 FROM agent_registry WHERE silicon_id=?",
+                                 (sid,)).fetchone() or not _si_teams(db, sid):
+        return _json_err("不存在", 404)
+    pub = db.execute("SELECT COALESCE(open,0) FROM silicon_pub WHERE silicon_id=?",
+                     (sid,)).fetchone()
+    if pub and pub[0]:
+        return _json_err("已开放，无需申请")
+    if any(_my_role(db, t, uid) for t in _si_teams(db, sid)):
+        return _json_err("同团队无需申请")
+    cur = db.execute("SELECT status FROM contacts WHERE owner_kind='u' AND owner_id=? "
+                     "AND target_kind='si' AND target_id=?",
+                     (str(uid), sid)).fetchone()
+    if cur and cur[0] == "accepted":
+        return web.json_response({"ok": True, "status": "accepted"})
+    if cur and cur[0] == "pending":              # 幂等：不重复写，msg 可更新
+        db.execute("UPDATE contacts SET msg=? WHERE owner_kind='u' AND owner_id=? "
+                   "AND target_kind='si' AND target_id=?", (msg, str(uid), sid))
+        db.commit()
+        return web.json_response({"ok": True, "status": "pending"})
+    db.execute("INSERT INTO contacts(owner_kind,owner_id,target_kind,target_id,"
+               "status,created,msg) VALUES('u',?,'si',?,'pending',?,?)",
+               (str(uid), sid, time.time(), msg))
+    db.commit()
+    urow = db.execute("SELECT name FROM users WHERE id=?", (uid,)).fetchone()
+    frame = {"t": "silicon_use_req", "uid": uid, "silicon_id": sid,
+             "sname": _si_name(db, sid), "name": (urow[0] if urow and urow[0] else "")}
+    if msg:
+        frame["msg"] = msg
+    devs = set()
+    for t in _si_teams(db, sid):
+        devs.update(r[0] for r in db.execute(
+            "SELECT device_id FROM team_nodes WHERE team_id=?", (t,)).fetchall())
+    for dev in sorted(devs):                     # 目标团队在线设备，按设备去重
+        await _tk_push(request.app, dev, frame)
+    return web.json_response({"ok": True, "status": "pending"})
+
+
+async def r_silicon_use_ok(request):
+    """POST /r/silicon_use_ok {uid, silicon_id}：目标团队 admin/owner 批准使用
+    申请（R-f 人类管理口径；权限锚定挂载团队而非边——mount join 与 P3-3 同源，
+    多团队挂载时任一挂载团队的 admin/owner 可批）。pending → accepted 并补
+    反向边（si→u，与 friend 边对称）；无 pending → 404。批准后给申请者在线
+    设备推 silicon_use_ok 帧。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("格式不对")
+    db = _db(request.app)
+    sid = str(data.get("silicon_id") or "").strip()
+    try:
+        applicant = int(data.get("uid"))
+    except (TypeError, ValueError):
+        return _json_err("无待处理的申请", 404)
+    teams = _si_teams(db, sid) if sid else []
+    if not teams:
+        return _json_err("不存在", 404)
+    if not any(_need_role(db, t, uid, "admin") for t in teams):
+        return _json_err("无权操作", 403)
+    if not db.execute("SELECT 1 FROM contacts WHERE owner_kind='u' AND owner_id=? "
+                      "AND target_kind='si' AND target_id=? AND status='pending'",
+                      (str(applicant), sid)).fetchone():
+        return _json_err("无待处理的申请", 404)
+    db.execute("UPDATE contacts SET status='accepted' WHERE owner_kind='u' "
+               "AND owner_id=? AND target_kind='si' AND target_id=? AND status='pending'",
+               (str(applicant), sid))
+    db.execute("INSERT INTO contacts(owner_kind,owner_id,target_kind,target_id,"
+               "status,created) VALUES('si',?,'u',?,'accepted',?) "
+               "ON CONFLICT(owner_kind,owner_id,target_kind,target_id) "
+               "DO UPDATE SET status='accepted'", (sid, str(applicant), time.time()))
+    db.commit()
+    await _friend_push(request.app, db, applicant,
+                       {"t": "silicon_use_ok", "uid": uid, "silicon_id": sid,
+                        "sname": _si_name(db, sid)})
+    return web.json_response({"ok": True, "silicon_id": sid, "uid": applicant,
+                              "status": "accepted"})
+
+
+async def r_silicon_use_pending(request):
+    """GET /r/silicon_use_pending —— 审批待办拉取面（P3-4 修复轮 1）：离线错过
+    silicon_use_req 推帧的 admin/owner 在这里对齐待办。权限锚与 use_ok 同口径：
+    请求者是任一挂载团队 admin/owner 才有回包，否则 403；rows=其有权审批的全部
+    pending 边 {uid, silicon_id, silicon_name, name, msg, created}，created 升序
+    （先来先批）；accepted 不出现；空列表 rows=[]。GET 不限流；msg 照旧不进
+    日志；设备代账号可读（_DEV_UID_PATHS /r/silicon_ 前缀既有）。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    db = _db(request.app)
+    admin_teams = {t for t in _uid_team_ids(db, uid)
+                   if _need_role(db, t, uid, "admin")}
+    if not admin_teams:
+        return _json_err("无权操作", 403)
+    rows = []
+    seen = set()
+    for oid, sid, msg, created in db.execute(
+            "SELECT owner_id, target_id, msg, created FROM contacts "
+            "WHERE owner_kind='u' AND target_kind='si' AND status='pending' "
+            "ORDER BY created, owner_id").fetchall():
+        key = (oid, sid)
+        if key in seen or not (set(_si_teams(db, sid)) & admin_teams):
+            continue                             # 不在请求者有权审批的团队挂载
+        seen.add(key)
+        try:
+            applicant = int(oid)
+        except (TypeError, ValueError):
+            continue
+        urow = db.execute("SELECT name FROM users WHERE id=?", (applicant,)).fetchone()
+        prow = db.execute("SELECT name FROM silicon_pub WHERE silicon_id=?",
+                          (sid,)).fetchone()
+        rows.append({"uid": applicant, "silicon_id": sid,
+                     "silicon_name": (prow[0] if prow and prow[0] else ""),
+                     "name": (urow[0] if urow and urow[0] else ""),
+                     "msg": str(msg or ""), "created": created or 0})
+    return web.json_response({"ok": True, "rows": rows})
 
 
 # ---------- 聊天（IM）----------
@@ -14722,6 +15230,12 @@ async def r_chat_new(request):
                     return _json_err("成员格式不正确", 400)
             except ValueError:
                 return _json_err("成员格式不正确", 400)
+        if m.startswith("sir:"):
+            # P3-5 寻址别名（在去重前落成规范键：别名与规范键同给也只入一条）。
+            m2 = _sir_resolve(db, m)
+            if not m2:
+                return _json_err("硅基成员不在这个团队", 403)
+            m = m2
         if m not in members:
             members.append(m)
     me = "u:%d" % uid
@@ -14731,9 +15245,9 @@ async def r_chat_new(request):
         if not m.startswith("si:"):
             continue                             # ext: 免检；u: 是账号
         parts = m.split(":", 2)
-        if len(parts) != 3 or not db.execute(
-                "SELECT 1 FROM team_silicon WHERE team_id=? AND device_id=? AND agent_id=?",
-                (team, parts[1], parts[2])).fetchone():
+        # P3-4 邀请同意制：si 成员可入 = 同团队 OR open=1 OR 建群者（=群主）
+        # 有 accepted 使用边（dm/group 同一闸，跨团队 DM/拉群解锁）。
+        if len(parts) != 3 or not _si_use_allowed(db, (uid,), team, parts[1], parts[2]):
             return _json_err("硅基成员不在这个团队", 403)
     # 好友闸按成员构成：成员集合恰好两个人类（u:）且分属不同团队、尚未成为
     # 好友时，不论 dm/group 都要先加好友。3+ 人类、含 si:/ext: 的集合、
@@ -16308,11 +16822,21 @@ async def r_chat_member_add(request):
                 return _json_err("成员格式不正确", 400)
         except ValueError:
             return _json_err("成员格式不正确", 400)
+    if member.startswith("sir:"):
+        # P3-5 寻址别名：落成规范键再过闸、再入账（台账只存规范 si: 键）。
+        member2 = _sir_resolve(db, member)
+        if not member2:
+            return _json_err("硅基成员不在这个团队", 403)
+        member = member2
     if member.startswith("si:"):
         parts = member.split(":", 2)
-        if len(parts) != 3 or not db.execute(
-                "SELECT 1 FROM team_silicon WHERE team_id=? AND device_id=? AND agent_id=?",
-                (team, parts[1], parts[2])).fetchone():
+        # P3-4 邀请同意制：闸同 chat_new（同团队 OR open=1 OR accepted 使用边），
+        # 边认「拉人者 或 群主」任一持有。
+        orow = db.execute("SELECT mem_id FROM chat_members WHERE chat_id=? "
+                          "AND role='owner'", (cid,)).fetchone()
+        owner_uid = _mem_human_uid(orow[0]) if orow else None
+        if len(parts) != 3 or not _si_use_allowed(
+                db, (uid, owner_uid), team, parts[1], parts[2]):
             return _json_err("硅基成员不在这个团队", 403)
     if not _chat_is_member(db, cid, member):
         db.execute("INSERT INTO chat_members(chat_id,mem_id,role,joined) "
@@ -16407,7 +16931,11 @@ async def _friend_push(app, db, uid, frame):
 
 async def r_friend_req(request):
     """好友申请：目标须存在且非自己；已 accepted/pending 幂等 ok（不重复推）；
-    否则落 pending 边（可带 ≤200 字验证消息）并给对方在线设备推 friend_req。"""
+    否则落 pending 边（可带 ≤200 字验证消息）并给对方在线设备推 friend_req。
+    body 带 {sid: silicon_id} 走硅基腿（免审批直加，xu 拍板「开放=授权」）：
+    open=1 自动通过（双边 accepted 照 P3-4 批准成对写法，无 pending 环节、无
+    推帧——没人审批自然没人待批）；open=0/查无统一同一句 404（无存在 oracle）；
+    重发幂等（顺带自愈反向边）。人类 uid 腿行为完全不变。"""
     uid = uid_of(request)
     if uid is None:
         return _json_err("未登录", 401)
@@ -16415,6 +16943,22 @@ async def r_friend_req(request):
     data = await _chat_body(request)
     if not isinstance(data, dict):
         return _json_err("格式不对")
+    sid = str(data.get("sid") or "").strip()
+    if sid:
+        pub = db.execute("SELECT name,open FROM silicon_pub WHERE silicon_id=?",
+                         (sid,)).fetchone()
+        if not pub or not int(pub[1] or 0):
+            return _json_err("没找到这个号", 404)
+        now = time.time()
+        for okind, oid, tkind, tid in (("u", str(uid), "si", sid),
+                                       ("si", sid, "u", str(uid))):
+            db.execute("INSERT INTO contacts(owner_kind,owner_id,target_kind,"
+                       "target_id,status,created) VALUES(?,?,?,?, 'accepted', ?) "
+                       "ON CONFLICT(owner_kind,owner_id,target_kind,target_id) "
+                       "DO UPDATE SET status='accepted'", (okind, oid, tkind, tid, now))
+        db.commit()
+        return web.json_response({"ok": True, "silicon_id": sid,
+                                  "name": pub[0] or "", "status": "accepted"})
     try:
         target = int(data.get("uid"))
     except (TypeError, ValueError):
@@ -16435,6 +16979,39 @@ async def r_friend_req(request):
         frame["msg"] = msg
     await _friend_push(request.app, db, target, frame)
     return web.json_response({"ok": True})
+
+
+async def r_friend_search(request):
+    """加好友查号：手机号（1 开头 11 位）或 #号（数字 uid）精确查找，命中回
+    {ok,uid,name}（不回 phone）。只做精确匹配——请求者必须已知道对方号码，
+    不给模糊/昵称搜索（防枚举）。查无/非法 q 一律同一句 404：手机腿和 uid 腿
+    不区分哪条没中，不给探测面。限流照 sisearch 先例（fsearch 600/h，按量触发
+    不按 q 触发——重开探测面的是按内容限流，不是次数）。"""
+    uid = uid_of(request)
+    if uid is None:
+        return _json_err("未登录", 401)
+    if not rate_ok(request.remote or "?", "fsearch", 600):
+        return _json_err("过于频繁", 429)
+    db = _db(request.app)
+    data = await _chat_body(request)
+    if not isinstance(data, dict):
+        return _json_err("没找到这个号", 404)
+    q = str(data.get("q") or "").strip()
+    row = None
+    if len(q) == 11 and q[0] == "1" and q.isdigit():
+        row = db.execute("SELECT id,name FROM users WHERE phone=?", (q,)).fetchone()
+    else:
+        try:
+            n = int(q)
+        except (TypeError, ValueError):
+            n = None
+        if n is not None:
+            row = db.execute("SELECT id,name FROM users WHERE id=?", (n,)).fetchone()
+    if not row:
+        return _json_err("没找到这个号", 404)
+    if row[0] == uid:
+        return _json_err("这就是你自己")
+    return web.json_response({"ok": True, "uid": row[0], "name": row[1] or ""})
 
 
 async def r_friend_ok(request):
@@ -16470,7 +17047,9 @@ async def r_friend_ok(request):
 
 async def r_friends(request):
     """我的好友（我方向 accepted 的对方 uid）+ 待我处理的申请（target=我、
-    status=pending 的申请人 {uid,msg}），两个列表都升序。"""
+    status=pending 的申请人 {uid,msg}）+ 硅基好友段（u→si accepted JOIN
+    silicon_pub 出 {sid,name,kind,avatar}，字段名照九键契约），三个列表都
+    升序。si 是新增键——人类列表形状不动，老客户端兼容（多出的键被忽略）。"""
     uid = uid_of(request)
     if uid is None:
         return _json_err("未登录", 401)
@@ -16493,7 +17072,15 @@ async def r_friends(request):
             pending.append({"uid": int(oid), "msg": str(msg or "")})
         except (TypeError, ValueError):
             pass
-    return web.json_response({"ok": True, "friends": friends, "pending": pending})
+    si = [{"sid": r[0], "name": r[1] or "", "kind": r[2] or "",
+           "avatar": r[3] or ""} for r in db.execute(
+            "SELECT c.target_id, p.name, p.kind, p.avatar FROM contacts c "
+            "JOIN silicon_pub p ON p.silicon_id=c.target_id "
+            "WHERE c.owner_kind='u' AND c.owner_id=? AND c.target_kind='si' "
+            "AND c.status='accepted' ORDER BY c.created, c.target_id",
+            (str(uid),)).fetchall()]
+    return web.json_response({"ok": True, "friends": friends,
+                              "pending": pending, "si": si})
 
 
 async def r_dev_del(request):
@@ -21211,6 +21798,604 @@ async def r_tts(request):
                         headers={"Cache-Control": "private, max-age=86400"})
 
 
+def _tts_stream_one(text, voice, model):
+    """单个模型流式合成：DashScope SSE → 逐段裸 PCM（24k）。
+
+    与 _tts_synth_one 同端同头同解析（凭证同源 ASR_KEY），差异只有
+    「边解析边产出」。首段自带 44 字节 WAV 头，掐掉（口径同 _tts_strip_wav）；
+    出来的是纯 24k/16bit/单声道 PCM，MMPG assistant.audio.delta 直接吃。
+    全程没出声（<1KB）照 _tts_synth_one 口径算失败。"""
+    import urllib.request
+    body = json.dumps({"model": model,
+                       "input": {"text": text, "voice": voice},
+                       "parameters": {"stream": True}}).encode()
+    req = urllib.request.Request(
+        "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        data=body, method="POST",
+        headers={"Authorization": "Bearer " + ASR_KEY, "Content-Type": "application/json",
+                 "X-DashScope-SSE": "enable"})
+    total = 0
+    head_done = False
+    pending = b""    # 首段 WAV 头可能被 SSE 事件边界切开：攒够再掐，头字节不漏进音频
+    with urllib.request.urlopen(req, timeout=60) as r:
+        buf = b""
+        while True:
+            chunk = r.read(8192)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                line = line.strip()
+                if not line.startswith(b"data:"):
+                    continue
+                payload = line[5:].strip()
+                if not payload or payload == b"[DONE]":
+                    continue
+                try:
+                    d = json.loads(payload)
+                except Exception:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                out = d.get("output") if isinstance(d.get("output"), dict) else {}
+                au = out.get("audio") if isinstance(out.get("audio"), dict) else {}
+                b64 = au.get("data")
+                if isinstance(b64, str) and b64:
+                    pcm = base64.b64decode(b64)
+                    if not head_done:
+                        pending += pcm
+                        if len(pending) < 44:   # 头没攒齐：先不下发
+                            continue
+                        pcm = _tts_strip_wav(pending)   # 首段掐 WAV 头
+                        pending = b""
+                        head_done = True
+                    if pcm:
+                        total += len(pcm)
+                        yield pcm
+    if pending:                     # 总量极小、头始终没攒齐：收尾掐一次
+        pcm = _tts_strip_wav(pending)
+        if pcm:
+            total += len(pcm)
+            yield pcm
+    if total < 1000:
+        raise RuntimeError("合成结果为空")
+
+
+def _tts_stream_gen(text, voice):
+    """流式合成总入口：多模型按序降级——只许在**首块产出前**降级。
+    推到一半换模型会把两段合成接驳成变调音频，宁可断流让调用方显式重试。"""
+    v = voice if voice in TTS_VOICES else TTS_VOICE
+    last = None
+    for model in (TTS_MODELS or [TTS_MODEL]):
+        produced = False
+        try:
+            for pcm in _tts_stream_one(text, v, model):
+                produced = True
+                yield pcm
+            return
+        except Exception as e:
+            last = e
+            if produced:
+                raise            # 已经出过声：断流可见，不换模型接驳
+            print("[relay] tts 流式模型 %s 失败，换下一个：%s"
+                  % (model, str(e)[:120]), flush=True)
+    raise last or RuntimeError("没有可用的语音合成模型")
+
+
+class _UpstreamBroke(Exception):
+    """上游腿异常标记：推流循环把 aiter 的原始异常打标再抛，与客户端写腿
+    （resp.write 的 ConnectionError = 听的人先走）分开归因——DashScope 中途
+    RST 这类上游错落进安静分支会误记成功、发终止块（审阅 Important 1）。"""
+
+
+def _tts_stream_aiter(gen):
+    """阻塞合成生成器（urllib 跑线程）→ 异步生成器。异常原样穿透：
+    首块前失败 → 路由回 502 可见错误；推流后失败 → 连接硬断（host 看得见）。"""
+    import queue
+    q = queue.Queue()
+    loop = asyncio.get_event_loop()
+    _done = object()
+
+    def _produce():
+        try:
+            for c in gen:
+                q.put(c)
+        except Exception as e:
+            q.put(e)
+        finally:
+            q.put(_done)
+
+    threading.Thread(target=_produce, daemon=True).start()
+
+    async def _iterate():
+        while True:
+            item = await loop.run_in_executor(None, q.get)
+            if item is _done:
+                return
+            if isinstance(item, Exception):
+                raise item
+            yield item
+    return _iterate()
+
+
+async def r_tts_stream(request):
+    """GET/POST /r/tts_stream —— 实时语音的流式 TTS：text → 24k PCM 边合边推。
+
+    /r/tts 家族同一套门（裁定 8：凭证单源，host 不复制 DashScope key）：
+    设备自证 + 未绑定账号 + 套餐 remind + 限额与 /r/tts 全对齐（同一个
+    "tts" 限额桶），差异只有「攒齐 WAV 整块」换成「裸 PCM 流式直推」。
+    上游首块没到手不落 200——上游挂了必须回可见错误状态，绝不静默空 200。
+    推到一半断流不补终止块装正常收尾：连接硬断，host 才看得见「断流」。"""
+    if request.method == "POST":
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "参数不全"}, status=400)
+    else:
+        data = dict(request.query)
+    if not isinstance(data, dict):
+        return web.json_response({"ok": False, "error": "参数不全"}, status=400)
+    if not ASR_KEY:
+        return web.json_response({"ok": False, "error": "中继未配置语音服务"}, status=503)
+    db = _db(request.app)
+    (dev, owner), err = _dev_self_auth(db, data)
+    if err:
+        return err
+    if owner is None:
+        return web.json_response({"ok": False, "error": "本机未绑定账号（请先在手机上配对）"})
+    if not plan_features(db, owner).get("remind", True):
+        return web.json_response(
+            {"ok": False, "upgrade": 1, "error": "语音播报是 Pro / Max 功能"}, status=403)
+    text = (data.get("text") or "").strip()
+    if not text:
+        return web.json_response({"ok": False, "error": "文本为空"}, status=400)
+    text = text[:TTS_MAX_CHARS]
+    voice = data.get("voice")
+    voice = voice.strip() if isinstance(voice, str) else ""
+    if voice not in TTS_VOICES:      # 表外音色：回默认，不报错（/r/tts 同口径）
+        voice = TTS_VOICE
+    if not rate_ok(dev, "tts", 600):  # 与 /r/tts 同一限额桶
+        return web.json_response({"ok": False, "error": "过于频繁"}, status=429)
+    _t0 = time.time()
+    aiter = _tts_stream_aiter(_tts_stream_gen(text, voice))
+    first = b""
+    try:
+        first = await aiter.__anext__()
+    except StopAsyncIteration:
+        first = b""
+    except Exception as e:
+        _svc_note("tts", False, (time.time() - _t0) * 1000,
+                  "%s: %s" % (type(e).__name__, str(e)[:200]))
+        return web.json_response(
+            {"ok": False, "error": "合成失败: %s" % str(e)[:120]}, status=502)
+    if not first:
+        _svc_note("tts", False, (time.time() - _t0) * 1000, "合成结果为空")
+        return web.json_response({"ok": False, "error": "合成结果为空"}, status=502)
+    resp = web.StreamResponse(headers={
+        "Content-Type": "audio/L16; rate=24000",
+        "Cache-Control": "no-store"})
+    sent = 0
+    finished = False
+    client_gone = ""
+    try:
+        await resp.prepare(request)
+        await resp.write(first)
+        sent = len(first)
+        while True:
+            try:
+                chunk = await aiter.__anext__()   # 上游腿：异常打标（Important 1）
+            except StopAsyncIteration:
+                chunk = None
+            except Exception as e:
+                raise _UpstreamBroke("%s: %s" % (type(e).__name__, str(e)[:120])
+                                     ) from e
+            if chunk is None:
+                finished = True
+                break
+            try:
+                await resp.write(chunk)           # 客户端腿：写侧连接断=听的人先走
+                sent += len(chunk)
+            except ConnectionError as e:
+                client_gone = "%s: %s" % (type(e).__name__, str(e)[:80])
+                break
+        if finished:
+            try:
+                await resp.write_eof()
+            except Exception:
+                pass
+    except asyncio.CancelledError:
+        raise                                  # 停机/取消：照常向上
+    except _UpstreamBroke as e:
+        # 上游断流（含 DashScope RST）：绝不与「听的人先走」混（审阅 Important 1）
+        # ——不补终止块装正常收尾，重抛底层异常让连接硬断，host 才看得见断流。
+        _svc_note("tts", False, (time.time() - _t0) * 1000, str(e)[:200])
+        print("[relay] tts_stream 上游断流 dev=%s：%s" % (dev[:8], str(e)[:120]),
+              flush=True)
+        raise (e.__cause__ or e) from None
+    except ConnectionError as e:
+        # resp.write 侧连接断（打断/关页）：安静收摊，不当事故
+        client_gone = client_gone or "%s: %s" % (type(e).__name__, str(e)[:80])
+        print("[relay] tts_stream 客户端先走 dev=%s：%s" % (dev[:8], client_gone[:80]),
+              flush=True)
+    except Exception as e:
+        # 写腿其他异常（罕见）：当事故可见
+        _svc_note("tts", False, (time.time() - _t0) * 1000,
+                  "%s: %s" % (type(e).__name__, str(e)[:200]))
+        print("[relay] tts_stream 推流异常 dev=%s：%s" % (dev[:8], str(e)[:120]),
+              flush=True)
+        raise
+    if finished:
+        _svc_note("tts", True, (time.time() - _t0) * 1000, n=len(text))
+        try:   # usage 同 r/tts 口径：成功后记（审阅 Minor 6）
+            usage_add(db, "tts:u%d:m:%s" % (owner, time.strftime("%Y-%m")), len(text))
+        except Exception:
+            pass
+        try:
+            path_bytes_add("/r/tts_stream", owner, "", len(text) + sent, 1)
+            traffic_add("product", len(text), sent, 1)
+        except Exception:
+            pass
+    elif client_gone:
+        # 半途人走：字节照实记（真上了网线），量与成功注都不给
+        try:
+            path_bytes_add("/r/tts_stream", owner, "", len(text) + sent, 1)
+            traffic_add("product", len(text), sent, 1)
+        except Exception:
+            pass
+    return resp
+
+
+# ---------- 实时语音能力路由（裁定 7：门面在中继，真身在 host）-------------------
+# 外部产品够不到 NAT 后的 host：中继鉴过产品能力 key 就地内转（隧道 req 帧，
+# _tunnel_plain 同协议），房间/RTC 凭证由 host /api/voice_room 生成后原样带回。
+# 凭证零泄漏（Review Focus 1）：token/secret 只活在响应体里，日志只有 id 前缀
+# 与名片名；吊销=翻 cap_keys.revoked 标志（设备冻结同款口径）。
+
+VOICE_HOST_TIMEOUT = 60          # create 要起专属窗（spawn 秒级），给足但不悬无界
+_VOICE_REG_MAX = 256             # session_id 登记封顶（内存面，重启即清——stop 还有 si_name 兜底）
+
+
+def _cap_key_insert(db, key_id, secret, label="", dev=""):
+    """发证入库（管理员面用；secret 只在签发响应里出现一次）。"""
+    db.execute("INSERT INTO cap_keys(id,secret,label,dev,created) VALUES(?,?,?,?,?)",
+               (key_id, secret, (label or "").strip()[:40], dev, time.time()))
+    db.commit()
+
+
+def _dev_frozen(db, dev):
+    """冻结闸（审阅 Important 1）：CLI --admin freeze 只设旗标不掉链（admin-api
+    freeze 才 drop_link），链活期间冻结机不得经能力门 create/stop/status——
+    冻结是滥用节制闸，「禁止一切操作」必须盖住这扇门。423=冻结（可恢复，
+    解冻即回）；403 是「凭证失效」语义会诱发 host 清凭证，不能挪用。"""
+    row = db.execute("SELECT frozen FROM devices WHERE id=?", (dev,)).fetchone()
+    return bool(row and row[0])
+
+
+def _cap_auth(db, data):
+    """产品能力 key 自证：{key, secret} → (row, None)；失败 → (None, 401 响应)。
+
+    无/坏/吊销一律 401（产品面语义：凭证无效不区分哪一种，不给枚举面；
+    响应体只有文案没有凭证材料）。row = {id, dev, label}。"""
+    kid = (data.get("key") or "").strip()
+    sec = (data.get("secret") or "").strip()
+    if not kid or not sec:
+        return None, web.json_response(
+            {"ok": False, "error": "缺能力凭证（key/secret）"}, status=401)
+    row = db.execute("SELECT secret, dev, label, revoked FROM cap_keys WHERE id=?",
+                     (kid,)).fetchone()
+    if not row or not hmac.compare_digest(str(row[0]).encode("utf-8"),
+                                          sec.encode("utf-8")):
+        return None, web.json_response(
+            {"ok": False, "error": "能力凭证无效"}, status=401)
+    if row[3]:
+        return None, web.json_response(
+            {"ok": False, "error": "能力凭证已吊销"}, status=401)
+    try:    # best effort：后台看「这把 key 最近有人用」
+        db.execute("UPDATE cap_keys SET last_used=? WHERE id=?", (time.time(), kid))
+        db.commit()
+    except Exception:
+        pass
+    return {"id": kid, "dev": row[1], "label": row[2] or ""}, None
+
+
+async def _voice_host_call(request, dev, payload, timeout=None):
+    """中继→host 内转（_tunnel_plain 同帧协议，不另起传输）：把 payload POST
+    给绑定的那台开发机 /api/voice_room，收一帧 res。
+    返回 (code, dict)；链路层失败给 (0, 离线) / (-1, 超时)——调用方翻 502/504。
+    绝不静默空成功：任何失败都带着说得清的 error 回产品。"""
+    ws = (request.app.get("links") or {}).get(dev)
+    if ws is None or getattr(ws, "closed", True):
+        return 0, {"error": "开发机离线，实时语音能力暂不可用"}
+    rid = request.app["rid"] = request.app.get("rid", 0) + 1
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    frame = {"t": "req", "id": rid, "m": "POST", "p": "/api/voice_room",
+             "headers": {"Content-Type": "application/json"},
+             "body": base64.b64encode(body).decode()}
+    fut = asyncio.get_event_loop().create_future()
+    request.app["pending"][rid] = (fut, dev)
+    try:
+        async with getattr(ws, "_cb_lock", asyncio.Lock()):
+            await ws.send_json(frame)
+        res = await asyncio.wait_for(fut, timeout or VOICE_HOST_TIMEOUT)
+    except asyncio.TimeoutError:
+        return -1, {"error": "开发机响应超时"}
+    except Exception as e:
+        return 0, {"error": "隧道错误: %s" % str(e)[:120]}
+    finally:
+        request.app["pending"].pop(rid, None)
+    code = int(res.get("code") or 0)
+    try:
+        d = json.loads(base64.b64decode(res.get("body") or "")
+                       .decode("utf-8", "ignore") or "{}")
+        if not isinstance(d, dict):
+            d = {}
+    except Exception:
+        d = {}
+    if code != 200 and not d.get("error"):
+        d["error"] = d.get("error") or "开发机返回 %s" % code
+    return code, d
+
+
+def _voice_reg(app):
+    return app.setdefault("voice_sessions", {})
+
+
+def _voice_reg_add(app, sid, si, room, product):
+    reg = _voice_reg(app)
+    reg[sid] = {"si": si, "room": room, "product": str(product or "")[:64],
+                "ts": time.time()}
+    while len(reg) > _VOICE_REG_MAX:                 # 挤最旧：登记只是 stop 的指路簿
+        old = min(reg, key=lambda k: reg[k].get("ts") or 0)
+        reg.pop(old, None)
+
+
+def _host_error(code, d, fallback):
+    """host 腿失败翻成可见响应：离线 502 / 超时 504 / host 4xx5xx 原样透传。"""
+    if code == -1:
+        return web.json_response({"ok": False, "error": d.get("error")}, status=504)
+    status = 502 if code == 0 else (code if 400 <= code < 600 else 502)
+    return web.json_response({"ok": False, "error": d.get("error") or fallback,
+                              **({"busy": d["busy"]} if d.get("busy") else {})},
+                             status=status)
+
+
+async def r_voice_test_page(request):
+    """GET /static/voice_test.html — 实时语音测试页（同源打开，免 CORS）。
+
+    页面唯一源在 host 仓 host/static/voice_test.html，部署时随 relay.py
+    一并放到同目录；文件缺席时 404 并写明放法（2026-12-14 实测三堵墙：
+    本地页面打 host 405 / 跨源打中继被 CORS 拦 / 中继不伺服页面 404，
+    本路由收口最后那堵）。"""
+    p = _pathlib.Path(__file__).with_name("voice_test.html")
+    if not p.is_file():
+        return web.Response(status=404,
+                            text="voice_test.html 未部署：与 relay.py 同目录放置后重启")
+    return web.Response(body=p.read_bytes(), content_type="text/html",
+                        headers={"Cache-Control": "no-store"})
+
+
+async def r_voice_session_create(request):
+    """POST /r/voice/session.create {key,secret,product,si_name} →
+    {room_id, uid, token, app_id, session_id, name}（裁定 7 四元组+指认 id）。
+
+    凭证即发即用：每会话全新房间全新 token，过期由产品 stop+create 换新
+    （host 忙检兜住 1:1——同一张名片第二个 create 是 409 可见错误，裁定 15，
+    绝不是第二个会话）。product 是不透明字符串键：不校验枚举、不落产品名
+    硬编码，只进登记与审计行。"""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    db = _db(request.app)
+    key, err = _cap_auth(db, data)
+    if err:
+        return err
+    if _dev_frozen(db, key["dev"]):    # 冻结闸盖住能力门（审阅 Important 1）
+        return web.json_response(
+            {"ok": False, "error": "开发机已冻结（禁止一切操作），解冻后恢复"},
+            status=423)
+    if not rate_ok(request.remote or "?", "voicecap", 120):
+        return web.json_response({"ok": False, "error": "过于频繁"}, status=429)
+    product = str(data.get("product") or "").strip()[:64]
+    si_name = str(data.get("si_name") or "").strip()[:120]
+    if not product or not si_name:
+        return web.json_response(
+            {"ok": False, "error": "缺 product 或 si_name"}, status=400)
+    code, d = await _voice_host_call(request, key["dev"],
+                                     {"action": "create", "name": si_name})
+    if code != 200:
+        print("[relay] voice create 拒绝 key=%s… si=%s dev=%s: %s"
+              % (key["id"][:8], si_name, key["dev"][:8], (d.get("error") or "")[:120]),
+              flush=True)
+        return _host_error(code, d, "实时语音会话建不起来")
+    if not (d.get("ok") and d.get("room_id") and d.get("uid")
+            and d.get("token") and d.get("app_id")):
+        # 200 但四元组不全（老 host/中间盒）：响亮失败，绝不发半份凭证装成功
+        return web.json_response(
+            {"ok": False, "error": "开发机响应缺凭证字段（host 版本太旧？）"}, status=502)
+    sid = "vs" + secrets.token_hex(12)
+    _voice_reg_add(request.app, sid, si_name, d.get("room_id") or "", product)
+    print("[relay] voice create key=%s… si=%s dev=%s product=%s room=%s"
+          % (key["id"][:8], si_name, key["dev"][:8], product,
+             str(d.get("room_id") or "")[:8]), flush=True)
+    return web.json_response({"ok": True, "session_id": sid, "name": si_name,
+                              "host_sid": str(d.get("sid") or ""),   # host 窗 sid：页面忙闲对账用（评测③）
+                              "room_id": d.get("room_id"), "uid": d.get("uid"),
+                              "token": d.get("token"), "app_id": d.get("app_id")})
+
+
+async def r_voice_session_stop(request):
+    """POST /r/voice/session.stop {key,secret, session_id | si_name} —— 停在途
+    实时会话、释放名片槽。session_id 由中继登记解析成名片；中继重启清了
+    登记就报 400 让产品改用 si_name（响亮，不静默当成功）。"""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    db = _db(request.app)
+    key, err = _cap_auth(db, data)
+    if err:
+        return err
+    if _dev_frozen(db, key["dev"]):    # 冻结闸盖住能力门（审阅 Important 1）
+        return web.json_response(
+            {"ok": False, "error": "开发机已冻结（禁止一切操作），解冻后恢复"},
+            status=423)
+    if not rate_ok(request.remote or "?", "voicecap", 120):
+        return web.json_response({"ok": False, "error": "过于频繁"}, status=429)
+    si_name = str(data.get("si_name") or "").strip()[:120]
+    sid = str(data.get("session_id") or "").strip()
+    if sid and not si_name:
+        ent = _voice_reg(request.app).pop(sid, None)
+        if ent is None:
+            return web.json_response(
+                {"ok": False,
+                 "error": "session_id 不认识（中继可能刚重启清了登记），请改用 si_name"},
+                status=400)
+        si_name = ent["si"]
+    if not si_name:
+        return web.json_response(
+            {"ok": False, "error": "缺 session_id 或 si_name"}, status=400)
+    code, d = await _voice_host_call(request, key["dev"],
+                                     {"action": "stop", "name": si_name})
+    if code != 200:
+        return _host_error(code, d, "实时语音会话停不下来")
+    if not d.get("ok"):
+        return web.json_response(
+            {"ok": False, "error": "开发机响应异常（缺 ok）"}, status=502)
+    for k in [k for k, v in _voice_reg(request.app).items()   # 按 si_name 停也要清登记：
+              if v.get("si") == si_name]:                     # 留着会让 session_id 指到死会话
+        _voice_reg(request.app).pop(k, None)
+
+    print("[relay] voice stop key=%s… si=%s dev=%s"
+          % (key["id"][:8], si_name, key["dev"][:8]), flush=True)
+    return web.json_response({"ok": True, "name": si_name})
+
+
+async def r_voice_status(request):
+    """GET /r/voice/status?key=&secret= —— 接入方扫描面（裁定 14）：能力在位
+    （凭证配没配）+ 各名片忙闲。绝不带凭证/房间内部字段——扫描器拿它挑
+    「接哪个硅基人」，凭证只有 create 给。host 不在线=502 响亮，不静默答
+    「全空闲」骗接入方。"""
+    db = _db(request.app)
+    key, err = _cap_auth(db, dict(request.query))
+    if err:
+        return err
+    if _dev_frozen(db, key["dev"]):    # 冻结闸盖住能力门（审阅 Important 1）
+        return web.json_response(
+            {"ok": False, "error": "开发机已冻结（禁止一切操作），解冻后恢复"},
+            status=423)
+    if not rate_ok(request.remote or "?", "voicecap", 120):   # 同桶：扫描别变成隧道打桩
+        return web.json_response({"ok": False, "error": "过于频繁"}, status=429)
+    code, d = await _voice_host_call(request, key["dev"], {"action": "status"})
+    if code != 200:
+        return _host_error(code, d, "开发机不在线，能力状态拿不到")
+    if not d.get("ok"):
+        return web.json_response(
+            {"ok": False, "error": "开发机响应异常（缺 ok）"}, status=502)
+    busy = [str(x) for x in (d.get("busy") or [])]
+    eligible = [str(x) for x in (d.get("eligible") or []) if str(x) not in busy]
+    # 2026-12-15 评测③：busy 项带 sid（链路摘要同源，无凭证字段）——页面轮询
+    # 对账「我的会话还在不在」，服务端超时收场时页面能看见。
+    sid_of = {}
+    for lk in (d.get("links") or []):
+        if isinstance(lk, dict) and lk.get("name"):
+            sid_of[str(lk["name"])] = str(lk.get("sid") or "")
+    sessions = [{"name": n, "busy": True, "sid": sid_of.get(n, "")} for n in busy] \
+        + [{"name": n, "busy": False, "sid": ""} for n in eligible]
+    return web.json_response({"ok": True, "capability": "realtime_voice",
+                              "rtc_configured": bool(d.get("rtc_configured")),
+                              "sessions": sessions})
+
+
+async def r_voice_caption(request):
+    """GET /r/voice/caption?key=&secret=&si_name=&since= —— 实时字幕增量对账
+    （2026-12-15 评测⑧：转写/回话字幕由开发机链路缓冲，页面 2s 轮询拉增量）。
+    纯转发不落存；会话不在=host 400 原样透传（页面据此知道会话结束了）。"""
+    db = _db(request.app)
+    key, err = _cap_auth(db, dict(request.query))
+    if err:
+        return err
+    if _dev_frozen(db, key["dev"]):
+        return web.json_response(
+            {"ok": False, "error": "开发机已冻结（禁止一切操作），解冻后恢复"},
+            status=423)
+    if not rate_ok(request.remote or "?", "voicecap_poll", 600):
+        return web.json_response({"ok": False, "error": "过于频繁"}, status=429)
+    si_name = str(request.query.get("si_name") or "").strip()[:120]
+    if not si_name:
+        return web.json_response({"ok": False, "error": "缺 si_name"}, status=400)
+    try:
+        since = int(str(request.query.get("since") or "0") or 0)
+    except ValueError:
+        since = 0
+    code, d = await _voice_host_call(request, key["dev"],
+                                     {"action": "caption", "name": si_name,
+                                      "since": since})
+    if code != 200:
+        return _host_error(code, d, "字幕拿不到（会话可能已结束）")
+    return web.json_response(d)
+
+
+async def r_admin_cap_key(request):
+    """POST /r/admin_api/cap_key {action: create|revoke|list} —— 管理员后台给
+    接入方产品签发/吊销能力 key（沿用 admin 发证面扩展，裁定 7）。create/revoke
+    走 _adm_sensitive（短信二次验证，同设备冻结口径）；secret 只在签发响应里
+    出现一次，list/日志面永远只有 id 与备注。"""
+    if not await _adm_auth(request):
+        return _adm_unauth()
+    db = _db(request.app)
+    try:
+        d = await request.json()
+    except Exception:
+        d = {}
+    act = str(d.get("action") or "")
+    if act in ("create", "revoke") and not await _adm_sensitive(request):
+        return _adm_need_sms(db)
+    if act == "create":
+        dev = str(d.get("dev") or "").strip()
+        row = db.execute("SELECT id FROM devices WHERE id=?", (dev,)).fetchone()
+        if not row:
+            return web.json_response({"ok": False, "error": "开发机不存在"}, status=404)
+        kid = "vk" + secrets.token_hex(12)
+        sec = secrets.token_hex(32)
+        _cap_key_insert(db, kid, sec, label=str(d.get("label") or ""), dev=dev)
+        _adm_audit(db, request, "cap_key_create", 0,
+                   None, {"key": kid[:12] + "…", "dev": dev,
+                          "label": (str(d.get("label") or "").strip()[:40])})
+        print("[admin] 签发能力 key %s… dev=%s" % (kid[:12], dev[:8]), flush=True)
+        return web.json_response({"ok": True, "key": {
+            "id": kid, "secret": sec, "dev": dev,
+            "label": (str(d.get("label") or "").strip()[:40])}})
+    if act == "revoke":
+        kid = str(d.get("id") or "").strip()
+        row = db.execute("SELECT revoked FROM cap_keys WHERE id=?", (kid,)).fetchone()
+        if not row:
+            return web.json_response({"ok": False, "error": "能力 key 不存在"}, status=404)
+        if not row[0]:
+            db.execute("UPDATE cap_keys SET revoked=? WHERE id=?", (time.time(), kid))
+            db.commit()
+        _adm_audit(db, request, "cap_key_revoke", 0,
+                   {"key": kid[:12] + "…", "revoked": row[0]},
+                   {"key": kid[:12] + "…", "revoked": time.time()})
+        # 在途会话不停（产品手里还有凭证）：吊销只封后续调用。被吊销方自己
+        # 发 stop 也是 401（审阅 Minor 5）——要立刻断开，账号主在名片面停会话。
+        return web.json_response({"ok": True, "msg": "已吊销：这把 key 的所有调用"
+                                  "一律 401（在途 RTC 会话不受影响，token 到期自然散；"
+                                  "需要立刻断开，让账号主在名片面停实时会话）"})
+    if act == "list":
+        rows = db.execute("SELECT id, label, dev, created, revoked, last_used "
+                          "FROM cap_keys ORDER BY created DESC LIMIT 200").fetchall()
+        return web.json_response({"ok": True, "keys": [
+            {"id": r[0], "label": r[1] or "", "dev": r[2], "created": r[3],
+             "revoked": r[4] or 0, "last_used": r[5] or 0} for r in rows]})
+    return web.json_response({"ok": False, "error": "未知操作"})
+
+
 def _fb_type(head):
     """按文件头认类型（不信文件名/MIME）：只放图片和视频。"""
     for magic, ext, mime in FB_MAGIC:
@@ -21779,6 +22964,15 @@ def main():
     app.router.add_post("/r/team_silicon_role", r_team_silicon_role)
     app.router.add_post("/r/team_silicon_del", r_team_silicon_del)
     app.router.add_post("/r/team_node_del", r_team_node_del)
+    # 硅基人社交面（P3-3）：open 唯一写点（admin）+ 跨团队搜索/公开名片（登录即可）
+    app.router.add_post("/r/team_silicon_perm", r_team_silicon_perm)
+    app.router.add_get("/r/silicon_search", r_silicon_search)
+    app.router.add_get("/r/silicon_card", r_silicon_card)
+    # 邀请同意制（P3-4）：open=0 硅基人申请-审批（pending→accepted 使用边，
+    # 解锁跨团队 DM/拉群；open 列零新写点）
+    app.router.add_post("/r/silicon_use_req", r_silicon_use_req)
+    app.router.add_post("/r/silicon_use_ok", r_silicon_use_ok)
+    app.router.add_get("/r/silicon_use_pending", r_silicon_use_pending)
     # IM 聊天层（计划A）：聊天/消息/已读只读走 GET，写操作与好友流走 POST
     app.router.add_get("/r/chats", r_chats)
     app.router.add_post("/r/chat_new", r_chat_new)
@@ -21795,6 +22989,7 @@ def main():
     app.router.add_post("/r/chat_member_del", r_chat_member_del)
     app.router.add_post("/r/chat_leave", r_chat_leave)
     app.router.add_post("/r/friend_req", r_friend_req)
+    app.router.add_post("/r/friend_search", r_friend_search)
     app.router.add_post("/r/friend_ok", r_friend_ok)
     app.router.add_get("/r/friends", r_friends)
     app.router.add_post("/r/pair", r_pair)
@@ -21819,6 +23014,15 @@ def main():
     app.router.add_post("/r/enroll", r_enroll)
     app.router.add_post("/r/devpair", r_devpair)
     app.router.add_post("/r/tts", r_tts)
+    app.router.add_get("/r/tts_stream", r_tts_stream)   # 实时语音流式 PCM（/r/tts 家族）
+    app.router.add_post("/r/tts_stream", r_tts_stream)
+    # 实时语音能力路由（裁定 7：产品接入门+每会话 RTC 凭证发放；Task 4）
+    app.router.add_post("/r/voice/session.create", r_voice_session_create)
+    app.router.add_post("/r/voice/session.stop", r_voice_session_stop)
+    app.router.add_get("/r/voice/status", r_voice_status)
+    app.router.add_get("/r/voice/caption", r_voice_caption)
+    app.router.add_get("/static/voice_test.html", r_voice_test_page)   # 同源测试页（免 CORS）
+    app.router.add_post("/r/admin_api/cap_key", r_admin_cap_key)   # 管理员发证/吊销
     app.router.add_post("/r/feedback", r_feedback)
     app.router.add_get("/r/feedback/list", r_feedback_list)
     app.router.add_get("/r/feedback/detail", r_feedback_detail)
@@ -21924,6 +23128,7 @@ def main():
     app.router.add_post("/api/ptt_fix", h_ptt_fix)   # 项目词表学习（同上）
     app.router.add_post("/api/ptt_proj", h_ptt_proj)
     app.router.add_post("/api/node_agents", h_node_agents)   # 项目摘要/术语种子（同上）
+    app.router.add_post("/api/silicon_pub", h_silicon_pub)   # P3-2 公开档案快照推送（host 事实源，开放/保存时推）
     app.router.add_post("/api/chat_send_dev", h_chat_send_dev)   # 硅基人自证发消息（计划 D）
     app.router.add_get("/api/chat_msgs_dev", h_chat_msgs_dev)   # P1.5 home 账本补齐拉取（Lane A Task 2）
     app.router.add_post("/api/chat_pending_claim", h_chat_pending_claim)   # P1.5 收件箱：认领挂起消息（Lane A Task 5）
